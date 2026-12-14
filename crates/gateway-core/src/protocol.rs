@@ -43,6 +43,24 @@ pub enum Frame {
         #[serde(rename = "commandId")]
         command_id: Option<Uuid>,
     },
+    #[serde(rename = "CONFIRM_HOME")]
+    ConfirmHome { v: u8 },
+    #[serde(rename = "TEST_TO")]
+    TestTo {
+        v: u8,
+        #[serde(rename = "commandId")]
+        command_id: Uuid,
+        station: u8,
+        #[serde(rename = "durationMs")]
+        duration_ms: u16,
+    },
+    #[serde(rename = "TIMED_DONE")]
+    TimedDone {
+        v: u8,
+        #[serde(rename = "commandId")]
+        command_id: Uuid,
+        station: u8,
+    },
     #[serde(rename = "MOVE_TO")]
     MoveTo {
         v: u8,
@@ -88,6 +106,9 @@ impl Frame {
             | Self::Button { v, .. }
             | Self::Status { v }
             | Self::State { v, .. }
+            | Self::ConfirmHome { v }
+            | Self::TestTo { v, .. }
+            | Self::TimedDone { v, .. }
             | Self::MoveTo { v, .. }
             | Self::Ack { v, .. }
             | Self::Moving { v, .. }
@@ -107,7 +128,13 @@ impl Frame {
             {
                 return Err(Error::Protocol("invalid nonce"))
             }
-            Self::MoveTo { station, .. } | Self::Arrived { station, .. }
+            Self::TestTo { duration_ms, .. } if !(100..14000).contains(duration_ms) => {
+                return Err(Error::Protocol("invalid duration"))
+            }
+            Self::TestTo { station, .. }
+            | Self::TimedDone { station, .. }
+            | Self::MoveTo { station, .. }
+            | Self::Arrived { station, .. }
                 if !(1..=6).contains(station) =>
             {
                 return Err(Error::Protocol("station out of range"))
@@ -116,7 +143,9 @@ impl Frame {
                 station: Some(station),
                 ..
             } if !(1..=6).contains(station) => return Err(Error::Protocol("station out of range")),
-            Self::MoveTo { command_id, .. }
+            Self::TestTo { command_id, .. }
+            | Self::TimedDone { command_id, .. }
+            | Self::MoveTo { command_id, .. }
             | Self::Arrived { command_id, .. }
             | Self::Ack { command_id, .. }
             | Self::Moving { command_id, .. }

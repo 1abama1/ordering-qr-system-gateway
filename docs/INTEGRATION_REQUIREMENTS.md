@@ -1,5 +1,8 @@
 # Изменения в соседних проектах
 
+> Ниже исторический отчёт о сенсорной версии. Для TIMED_CONVEYOR используйте [инструкцию стенда](../firmware/arduino/README.md), [актуальный протокол](SERIAL_PROTOCOL.md) и [контракт](HARDWARE_V1.md).
+
+
 Проверено 2026-11-24 по локальным checkout. Backend 845f823, docs/API_CONTRACT.md, docs/WEBSOCKET_EVENTS.md, docs/ARCHITECTURE.md и SecurityConfig.java. Frontend: src/features/realtime/Provider.tsx и src/pages/kitchen/KitchenPage.tsx. Соседние репозитории не изменялись.
 
 ## Что сейчас отсутствует

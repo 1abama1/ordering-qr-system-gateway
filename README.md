@@ -2,7 +2,7 @@
 
 Windows desktop hardware agent: Rust + Tauri 2 + React/TypeScript. Отдельные serial controller, protocol simulator, SQLite command ledger/outbox и HTTPS Device API adapter. UI и окно не владеют фоновым lifecycle: heartbeat/serial продолжают работать в трее.
 
-**Статус интеграции:** соседний backend пока не реализует Device API, frontend не принимает аппаратные события. Gateway не изображает успешное подключение. Контракт и точные изменения: [INTEGRATION_REQUIREMENTS](docs/INTEGRATION_REQUIREMENTS.md). Физический привод по умолчанию отключён в firmware до настройки по схеме. Полная аппаратная приёмка ещё необходима.
+[Стенд без датчиков положения](firmware/arduino/README.md) · [Serial](docs/SERIAL_PROTOCOL.md) · [Device API](docs/HARDWARE_V1.md). Реальный привод по умолчанию отключён до проверки схемы. Перед каждой доставкой вручную подготовьте загрузочную позицию и подтвердите HOME в Gateway.
 
 ## Запуск разработчика
 
@@ -13,7 +13,7 @@ npm ci
 npm run desktop:dev
 ```
 
-`npm run dev` запускает только frontend на 127.0.0.1:1420; в браузере показывается отсутствие desktop runtime, тестовые показания не подставляются. Для программной проверки без Arduino откройте Диагностику → Включить симулятор. Кнопки → виртуальная клавиатура; Конвейер → движение к станции с подтверждением. Production intake в simulation заблокирован.
+`npm run dev` запускает только frontend на 127.0.0.1:1420; в браузере показывается отсутствие desktop runtime, тестовые показания не подставляются. Для программной проверки без Arduino откройте Диагностику → Включить симулятор. Кнопки → виртуальная клавиатура; Конвейер → подтвердить HOME → тест станции. Production intake в simulation заблокирован.
 
 ## Проверки и сборка
 
@@ -32,9 +32,9 @@ Lockfiles включены. Создаётся `target/release/dastor-gateway.ex
 
 - Приём remote commands по умолчанию на паузе после каждого запуска; Interrupted movements не повторяются.
 - commandId сохраняется до ack/write; повтор не запускает мотор. SENT записывается до serial write, неизвестный исход требует осмотра.
-- ACK ≠ ARRIVED. Прибытие подтверждается датчиком с совпадающими commandId и station.
+- В TIMED_CONVEYOR результат TIMED_DONE даёт расчётную станцию. Физическое прибытие подтверждает сотрудник.
 - USB loss/reset/timeout при движении: NEEDS_INSPECTION, software STOP, запрет нового движения до свежего безопасного STATUS и подтверждения оператора.
-- Backend outage: новые remote движения запрещены; текущая операция завершается по локальным датчикам/таймауту. E-stop физически независим от Windows, USB и сети.
+- Backend outage: новые remote движения запрещены; текущая операция завершается по локальному таймеру или сигналу старого сенсорного контроллера. E-stop физически независим от Windows, USB и сети.
 - Results outbox at-least-once, button events только короткий TTL без retry. Exactly-once не обещается.
 - Credentials только в Windows Credential Manager. Production только TLS, redirects запрещены; release игнорирует debug loopback HTTP setting.
 - Нет local HTTP server, shell plugin, arbitrary serial IPC или credentials в React. Локальный main webview, CSP и минимальные capabilities.

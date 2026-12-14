@@ -29,7 +29,7 @@ pub enum Scenario {
     Delayed,
     Reset,
     Disconnect,
-    SensorFailure,
+    TimerFailure,
 }
 pub struct SimulatedSerialTransport(DuplexStream);
 #[async_trait]
@@ -63,13 +63,15 @@ async fn run(mut device: DuplexStream, mut rx: mpsc::Receiver<SimControl>) -> Re
     let mut codec = SerialProtocolCodec::default();
     let mut buffer = [0u8; 512];
     let mut seq = 0;
-    let mut station = Some(1);
-    let mut state = ConveyorState::Ready;
+    let mut station = None;
+    let mut last_host = Instant::now();
+    let mut started = Instant::now();
+    let mut state = ConveyorState::AwaitingHome;
     let mut active: Option<(Uuid, u8, Instant)> = None;
     let mut release: Vec<(HardwareButton, Instant)> = Vec::with_capacity(6);
     let mut lost_ack = false;
     let mut duplicate = false;
-    let mut sensor_failure = false;
+    let mut timer_failure = false;
     let mut delayed = false;
     let mut hello = false;
     let mut last_id: Option<Uuid> = None;
@@ -79,24 +81,43 @@ async fn run(mut device: DuplexStream, mut rx: mpsc::Receiver<SimControl>) -> Re
             n = device.read(&mut buffer) => {
                 let n = n?; if n == 0 { break; }
                 for frame in codec.feed(&buffer[..n]).into_iter().flatten() {
+                    let test_ms = match frame {
+                        Frame::TestTo { duration_ms, .. } => Some(duration_ms),
+                        _ => None,
+                    };
                     match frame {
-                        Frame::Hello{nonce,..} => { hello=true; seq=0; send(&mut device, Frame::HelloAck{v:1,nonce,fw:"1.0.0".into(),cap:vec!["BUTTONS".into(),"CONVEYOR".into()]}).await?; }
-                        Frame::Status{..} if hello => { send(&mut device,Frame::State{v:1,state,station,safe:matches!(state,ConveyorState::Ready|ConveyorState::Arrived),command_id:active.map(|a|a.0)}).await?; }
-                        Frame::Ping{..} if hello => { send(&mut device,Frame::Pong{v:1}).await?; }
-                        Frame::MoveTo{command_id,station:target,..} if hello => {
-                            if last_id == Some(command_id) { send(&mut device,Frame::Ack{v:1,command_id}).await?; continue; }
-                            if active.is_some() || !matches!(state,ConveyorState::Ready|ConveyorState::Arrived) { send(&mut device,Frame::Fault{v:1,code:"BUSY".into()}).await?; continue; }
+                        Frame::Hello{nonce,..} => { hello=true; seq=0; last_host=Instant::now();station=None;
+                            state=if active.take().is_some() {ConveyorState::Fault} else {ConveyorState::AwaitingHome}; send(&mut device, Frame::HelloAck{v:1,nonce,fw:"1.0.0".into(),cap:vec!["BUTTONS".into(),"CONVEYOR".into(),"TIMED_CONVEYOR".into()]}).await?; }
+                        Frame::Status{..} if hello => { send(&mut device,Frame::State{v:1,state,station,safe:active.is_none() && state!=ConveyorState::EStop,command_id:active.map(|a|a.0)}).await?; }
+                        Frame::Ping{..} if hello => { last_host=Instant::now();send(&mut device,Frame::Pong{v:1}).await?; }
+                        Frame::ConfirmHome{..} if hello => {
+                            if matches!(state,ConveyorState::AwaitingHome|ConveyorState::TimedDone|ConveyorState::Ready) {
+                                state=ConveyorState::Ready;station=None;
+                                send(&mut device,Frame::State{v:1,state,station,safe:true,command_id:None}).await?;
+                            }
+                        }
+                        Frame::TestTo{command_id,station:target,..} | Frame::MoveTo{command_id,station:target,..} if hello => {
+                            if last_id == Some(command_id) || active.is_some() || state!=ConveyorState::Ready {
+                                active=None;station=None;state=ConveyorState::Fault;
+                                send(&mut device,Frame::Fault{v:1,code:"NOT_READY".into()}).await?; continue;
+                            }
                             last_id=Some(command_id); state=ConveyorState::Moving;station=None;
-                            if !lost_ack { send(&mut device,Frame::Ack{v:1,command_id}).await?; }
+                            if !lost_ack {
+                                send(&mut device,Frame::Ack{v:1,command_id}).await?;
+                                send(&mut device,Frame::Moving{v:1,command_id}).await?;
+                            }
                             lost_ack=false;
-                            send(&mut device,Frame::Moving{v:1,command_id}).await?;
-                            active=Some((command_id,target,Instant::now()+Duration::from_millis(if delayed { 17000 } else { 900 })));
+                            started=Instant::now();last_host=started;
+                            let ms=test_ms.unwrap_or([2000,2000,5000,5000,8000,8000][usize::from(target-1)]);
+                            active=Some((command_id,target,started+Duration::from_millis(if delayed {17000} else {u64::from(ms)})));
                             delayed=false;
                         }
-                        Frame::Stop{..} => { active=None; state=ConveyorState::Fault; send(&mut device,Frame::Fault{v:1,code:"STOPPED".into()}).await?; }
-                        Frame::ResetFault{..} => {
-                            if active.is_none() && station.is_some() && state != ConveyorState::EStop { state=ConveyorState::Ready; }
-                            send(&mut device,Frame::State{v:1,state,station,safe:state==ConveyorState::Ready,command_id:None}).await?;
+                        Frame::Stop{..} => { active=None; station=None; state=ConveyorState::Fault; send(&mut device,Frame::Fault{v:1,code:"STOPPED".into()}).await?; }
+                        Frame::ResetFault{..} if hello => {
+                            if active.is_none() && state != ConveyorState::EStop {
+                                state=ConveyorState::AwaitingHome; station=None;timer_failure=false;
+                            }
+                            send(&mut device,Frame::State{v:1,state,station,safe:state==ConveyorState::AwaitingHome,command_id:None}).await?;
                         }
                         _ => {}
                     }
@@ -113,15 +134,15 @@ async fn run(mut device: DuplexStream, mut rx: mpsc::Receiver<SimControl>) -> Re
                         release.push((button,Instant::now()+Duration::from_millis(200)));
                     }
                     Some(SimControl::Scenario{kind}) => match kind {
-                        Scenario::LostAck => { lost_ack=true;sensor_failure=true; },
+                        Scenario::LostAck => { lost_ack=true;timer_failure=true; },
                         Scenario::Duplicate => duplicate=true,
                         Scenario::InvalidJson => { device.write_all(b"{broken-json}\n").await?; },
                         Scenario::Delayed => delayed=true,
-                        Scenario::SensorFailure => sensor_failure=true,
+                        Scenario::TimerFailure => timer_failure=true,
                         Scenario::Disconnect|Scenario::Reset => break,
                         Scenario::Fault|Scenario::EStop => {
-                            active=None;state=if matches!(kind,Scenario::EStop) { ConveyorState::EStop } else { ConveyorState::Fault };
-                            send(&mut device,Frame::Fault{v:1,code:if matches!(kind,Scenario::EStop) { "E_STOP" } else { "SENSOR_FAILURE" }.into()}).await?;
+                            active=None;station=None;state=if matches!(kind,Scenario::EStop) { ConveyorState::EStop } else { ConveyorState::Fault };
+                            send(&mut device,Frame::Fault{v:1,code:if matches!(kind,Scenario::EStop) { "E_STOP" } else { "DRIVER_FAULT" }.into()}).await?;
                         }
                     },
                     _ => {}
@@ -131,10 +152,19 @@ async fn run(mut device: DuplexStream, mut rx: mpsc::Receiver<SimControl>) -> Re
                 let due_buttons:Vec<_>=release.iter().filter(|(_,due)|Instant::now()>=*due).map(|(button,_)|*button).collect();
                 release.retain(|(button,_)|!due_buttons.contains(button));
                 for button in due_buttons {seq+=1;send(&mut device,Frame::Button{v:1,seq,b:button,edge:ButtonEdge::Release}).await?;}
+                if hello && last_host.elapsed() >= Duration::from_secs(3) {
+                    hello=false;active=None;station=None;state=ConveyorState::Fault;
+                    send(&mut device,Frame::Fault{v:1,code:"HOST_TIMEOUT".into()}).await?;
+                }
                 if let Some((id,target,due))=active {
-                    if Instant::now()>=due && !sensor_failure {
-                        active=None;state=ConveyorState::Arrived;station=Some(target);
-                        send(&mut device,Frame::Arrived{v:1,command_id:id,station:target}).await?;
+                    if started.elapsed() >= Duration::from_secs(14) {
+                        active=None;state=ConveyorState::Fault;
+                        send(&mut device,Frame::Fault{v:1,code:"MOVE_TIMEOUT".into()}).await?;
+                        continue;
+                    }
+                    if Instant::now()>=due && !timer_failure {
+                        active=None;state=ConveyorState::TimedDone;station=Some(target);
+                        send(&mut device,Frame::TimedDone{v:1,command_id:id,station:target}).await?;
                     }
                 }
             }

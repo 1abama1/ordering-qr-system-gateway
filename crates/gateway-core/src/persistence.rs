@@ -96,10 +96,10 @@ impl Persistence for LocalEventStore {
     fn record(&mut self, event: &CommandExecutionResult, simulation: bool) -> Result<()> {
         let payload = serde_json::to_string(event).map_err(|_| Error::Config("event encoding"))?;
         let transaction = self.connection.transaction()?;
-        let scope: String = transaction.query_row(
-            "SELECT scope FROM commands WHERE id=?1",
+        let (scope, local): (String, bool) = transaction.query_row(
+            "SELECT scope,simulation FROM commands WHERE id=?1",
             [event.command_id.to_string()],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         transaction.execute(
             "UPDATE commands SET phase=?2 WHERE id=?1",
@@ -110,7 +110,7 @@ impl Persistence for LocalEventStore {
             params![event.event_id.to_string(), payload],
         )?;
         transaction.execute("DELETE FROM journal WHERE rowid NOT IN (SELECT rowid FROM journal ORDER BY rowid DESC LIMIT 2000)",[])?;
-        if !simulation {
+        if !simulation && !local {
             transaction.execute(
                 "INSERT INTO outbox VALUES(?1,?2,?3,?4)",
                 params![
@@ -126,7 +126,7 @@ impl Persistence for LocalEventStore {
     }
     fn recover(&mut self) -> Result<Vec<CommandExecutionResult>> {
         let ids = {
-            let mut statement = self.connection.prepare("SELECT id,simulation FROM commands WHERE phase NOT IN ('ARRIVED','FAULT','NEEDS_INSPECTION','REJECTED')")?;
+            let mut statement = self.connection.prepare("SELECT id,simulation FROM commands WHERE phase NOT IN ('ARRIVED','TIMED_DONE','FAULT','NEEDS_INSPECTION','REJECTED')")?;
             let rows =
                 statement.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))?;
             rows.collect::<std::result::Result<Vec<_>, _>>()?

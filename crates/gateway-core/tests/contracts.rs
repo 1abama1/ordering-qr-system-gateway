@@ -164,7 +164,7 @@ async fn backend_command_through_same_serial_protocol_and_result_api() {
         command_id: id,
         device_id: device,
         action: "MOVE_TO".into(),
-        target_station: 4,
+        target_station: 1,
         order_id: 42,
         issued_at: Utc::now() - Duration::seconds(1),
         expires_at: Utc::now() + Duration::seconds(30),
@@ -222,11 +222,25 @@ async fn backend_command_through_same_serial_protocol_and_result_api() {
         matches!(read_until(&mut serial,&mut codec,|f|matches!(f,Frame::HelloAck{..})).await,Frame::HelloAck{nonce:n,..}if n==nonce)
     );
     serial
+        .write(&Frame::ConfirmHome { v: 1 }.encode().unwrap())
+        .await
+        .unwrap();
+    read_until(&mut serial, &mut codec, |f| {
+        matches!(
+            f,
+            Frame::State {
+                state: ConveyorState::Ready,
+                ..
+            }
+        )
+    })
+    .await;
+    serial
         .write(
             &Frame::MoveTo {
                 v: 1,
                 command_id: id,
-                station: 4,
+                station: received.target_station,
             }
             .encode()
             .expect("encode"),
@@ -234,13 +248,13 @@ async fn backend_command_through_same_serial_protocol_and_result_api() {
         .await
         .expect("move");
     let arrived = read_until(&mut serial, &mut codec, |f| {
-        matches!(f, Frame::Arrived { .. })
+        matches!(f, Frame::TimedDone { .. })
     })
     .await;
-    assert!(matches!(arrived,Frame::Arrived{command_id,station:4,..}if command_id==id));
-    api.publish(&token, &CommandExecutionResult::new(id, "ARRIVED"))
-        .await
-        .expect("publish");
+    assert!(matches!(arrived,Frame::TimedDone{command_id,station:1,..}if command_id==id));
+    let mut result = CommandExecutionResult::new(id, "TIMED_DONE");
+    result.station = Some(received.target_station);
+    api.publish(&token, &result).await.expect("publish");
     drop(serial);
     assert!(task.await.expect("join").is_ok());
 }

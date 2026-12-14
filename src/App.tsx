@@ -1,3 +1,4 @@
+/// <reference types="vite/client" />
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { listen } from "@tauri-apps/api/event";
@@ -50,6 +51,9 @@ const labels: Record<string, string> = {
   DISCONNECTED: "Отключён",
   INITIALIZING: "Инициализация",
   READY: "Готов к работе",
+  AWAITING_HOME: "Ожидание установки заказа",
+  CALIBRATING: "Тестовое движение",
+  TIMED_DONE: "Двигатель остановлен по таймеру",
   MOVING: "В движении",
   ARRIVED: "Прибытие подтверждено",
   FAULT: "Ошибка оборудования",
@@ -175,7 +179,13 @@ function Stations({ status }: { status: Status }) {
         >
           <span>СТАНЦИЯ</span>
           <b>{station.toString().padStart(2, "0")}</b>
-          <small>Столик {index + 1}</small>
+          <small>
+            {status.capabilities.includes("TIMED_CONVEYOR")
+              ? status.estimatedPosition === station
+                ? "Расчётная"
+                : "По таймеру"
+              : "Столик " + (index + 1)}
+          </small>
           <i />
         </div>
       ))}
@@ -220,7 +230,7 @@ function Overview({ s, act }: { s: Status; act: Act }) {
             {s.simulation
               ? "Работает симулятор. Production telemetry и удалённые команды отключены."
               : s.handshakeComplete
-                ? "Контроллер проверен. Готовность определяется физическими датчиками."
+                ? "Контроллер подключён. Проверьте готовность перед отправкой."
                 : "Подключите контроллер и завершите проверку оборудования."}
           </p>
         </div>
@@ -261,9 +271,13 @@ function Overview({ s, act }: { s: Status; act: Act }) {
           icon={<Gauge />}
           good={s.safe}
           detail={
-            s.position
-              ? `Физическая станция ${s.position}`
-              : "Позиция не определена"
+            s.homeConfirmed
+              ? "HOME подтверждён"
+              : s.estimatedPosition
+                ? "Расчётная станция " + s.estimatedPosition
+                : s.position
+                  ? `Физическая станция ${s.position}`
+                  : "Позиция не определена"
           }
         />
         <Metric
@@ -290,7 +304,7 @@ function Overview({ s, act }: { s: Status; act: Act }) {
           <Stations status={s} />
           <div className="panel-foot">
             <span>
-              <i className="legend-dot" /> Подтверждение датчиком
+              <i className="legend-dot" /> Подтверждённая позиция
             </span>
             <span>
               {s.activeCommand
@@ -339,7 +353,7 @@ function Overview({ s, act }: { s: Status; act: Act }) {
             </b>
             <p>
               {s.activeCommand
-                ? "Ожидается подтверждение датчика ARRIVED."
+                ? "Выполняется движение. Проверьте прибытие отдельно."
                 : "ACK не считается подтверждением прибытия."}
             </p>
             {s.activeCommand && (
@@ -495,10 +509,12 @@ function Devices({ s, act }: { s: Status; act: Act }) {
     </div>
   );
 }
-function Conveyor({ s, act }: { s: Status; act: Act }) {
-  const [confirm, setConfirm] = useState<number | "inspect" | "reset" | null>(
-    null,
-  );
+export function Conveyor({ s, act }: { s: Status; act: Act }) {
+  const timed = s.capabilities.includes("TIMED_CONVEYOR");
+  const [times, setTimes] = useState([2000, 2000, 5000, 5000, 8000, 8000]);
+  const [confirm, setConfirm] = useState<
+    number | "inspect" | "home" | "reset" | null
+  >(null);
   return (
     <>
       <Panel
@@ -514,15 +530,38 @@ function Conveyor({ s, act }: { s: Status; act: Act }) {
           >
             <Square size={15} /> STOP
           </button>
+          {timed && (
+            <button
+              className="primary"
+              disabled={
+                !s.handshakeComplete ||
+                s.homeConfirmed ||
+                !!s.activeCommand ||
+                !["AWAITING_HOME", "TIMED_DONE", "NEEDS_INSPECTION"].includes(
+                  s.state,
+                )
+              }
+              onClick={() => setConfirm("home")}
+            >
+              Подтвердить HOME
+            </button>
+          )}
           <button
-            disabled={!s.handshakeComplete}
+            disabled={
+              !s.handshakeComplete ||
+              !!s.activeCommand ||
+              (timed && !s.homeConfirmed)
+            }
             onClick={() => setConfirm("inspect")}
           >
             <ShieldCheck size={15} /> Подтвердить осмотр
           </button>
           <button
             disabled={
-              !s.handshakeComplete || s.position === null || !!s.activeCommand
+              !s.handshakeComplete ||
+              (!timed && s.position === null) ||
+              !!s.activeCommand ||
+              s.state === "E_STOP"
             }
             onClick={() => setConfirm("reset")}
           >
@@ -540,30 +579,67 @@ function Conveyor({ s, act }: { s: Status; act: Act }) {
         )}
       </Panel>
       <div className="grid-two">
-        <Panel title="Тест движения · Simulation">
+        <Panel
+          title={
+            s.simulation
+              ? "Калибровка · симулятор"
+              : "Калибровка · реальный привод"
+          }
+        >
           <p className="panel-copy">
-            Ручные движения доступны в симуляторе после проверки готовности.
-            Реальное движение принимается только через Device API и безопасный
-            hardware adapter.
+            Приостановите приём, установите груз на старт и подтвердите HOME
+            перед каждым тестом. Время в мс действует только на пробный пуск.
+            Для доставки перенесите значения в HardwareConfig.h и прошейте Uno.
           </p>
-          <div className="actions">
-            {[1, 2, 3, 4, 5, 6].map((station) => (
-              <button
-                key={station}
-                disabled={!s.simulation || !s.safe || !!s.activeCommand}
-                onClick={() => setConfirm(station)}
-              >
-                Станция {station}
-              </button>
-            ))}
-          </div>
+          {timed && (
+            <div className="actions">
+              {times.map((ms, i) => (
+                <label key={i}>
+                  Станция {i + 1} · мс
+                  <input
+                    type="number"
+                    min={100}
+                    max={13999}
+                    value={ms || ""}
+                    onChange={(e) =>
+                      setTimes(
+                        times.map((value, j) =>
+                          i === j ? Number(e.target.value) : value,
+                        ),
+                      )
+                    }
+                  />
+                  <button
+                    disabled={
+                      !s.paused ||
+                      !s.safe ||
+                      !s.homeConfirmed ||
+                      !!s.activeCommand ||
+                      !Number.isInteger(ms) ||
+                      ms < 100 ||
+                      ms >= 14000
+                    }
+                    onClick={() => setConfirm(i + 1)}
+                  >
+                    Тест {i + 1}
+                  </button>
+                </label>
+              ))}
+            </div>
+          )}
         </Panel>
         <Panel title="Текущее выполнение">
           <dl>
             <dt>Состояние</dt>
             <dd>{labels[s.state]}</dd>
             <dt>Позиция</dt>
-            <dd>{s.position ?? "Неизвестна"}</dd>
+            <dd>
+              {s.homeConfirmed
+                ? "HOME подтверждён"
+                : s.estimatedPosition
+                  ? "Расчётная станция " + s.estimatedPosition
+                  : (s.position ?? "Неизвестна")}
+            </dd>
             <dt>Команда</dt>
             <dd className="mono">{short(s.activeCommand)}</dd>
             <dt>Безопасность</dt>
@@ -577,28 +653,39 @@ function Conveyor({ s, act }: { s: Status; act: Act }) {
       {confirm !== null && (
         <Confirm
           title={
-            confirm === "inspect"
-              ? "Подтверждение осмотра"
-              : confirm === "reset"
-                ? "Сброс аппаратной ошибки"
-                : "Тестовое движение"
+            confirm === "home"
+              ? "Подтверждение загрузочной позиции"
+              : confirm === "inspect"
+                ? "Подтверждение осмотра"
+                : confirm === "reset"
+                  ? "Сброс аппаратной ошибки"
+                  : "Тестовое движение"
           }
           onClose={() => setConfirm(null)}
           onConfirm={() =>
             act(
-              confirm === "inspect"
-                ? { type: "inspect", confirmed: true }
-                : confirm === "reset"
-                  ? { type: "reset_fault", confirmed: true }
-                  : { type: "manual_move", station: confirm, confirmed: true },
+              confirm === "home"
+                ? { type: "confirm_home", confirmed: true }
+                : confirm === "inspect"
+                  ? { type: "inspect", confirmed: true }
+                  : confirm === "reset"
+                    ? { type: "reset_fault", confirmed: true }
+                    : {
+                        type: "calibrate",
+                        station: confirm,
+                        duration_ms: times[confirm - 1],
+                        confirmed: true,
+                      },
             )
           }
         >
-          {confirm === "inspect"
-            ? "Подтверждаю осмотр механизма, отсутствие людей в зоне движения и безопасный неподвижный STATUS от контроллера."
-            : confirm === "reset"
-              ? "Подтверждаю, что механизм неподвижен, датчик позиции исправен, аппаратный E-stop освобождён. RESET_FAULT не включает мотор. После сброса подтвердите осмотр отдельно."
-              : `Запустить симулированное движение к станции ${confirm}? Это не сигнал реальному мотору.`}
+          {confirm === "home"
+            ? "Груз вручную установлен на стартовой отметке, механизм неподвижен, зона свободна. Подтверждение HOME не запускает двигатель."
+            : confirm === "inspect"
+              ? "Подтверждаю осмотр механизма, отсутствие людей в зоне движения и безопасный неподвижный STATUS от контроллера."
+              : confirm === "reset"
+                ? "Подтверждаю, что механизм неподвижен, аппаратный E-stop освобождён. RESET_FAULT не включает мотор. После сброса подтвердите осмотр отдельно."
+                : `${s.simulation ? "Симуляция" : "Будет включён реальный двигатель"}. Станция ${confirm}, ${times[confirm - 1]} мс. Зона движения свободна?`}
         </Confirm>
       )}
     </>
@@ -689,11 +776,11 @@ function Connections({ s, act }: { s: Status; act: Act }) {
             <RefreshCw size={15} /> Переподключить
           </button>
         </div>
-        <div className="warning">
-          <TriangleAlert size={17} />
+        <div className="info-note">
+          <ShieldCheck size={17} />
           <span>
-            Device API пока отсутствует в соседнем backend. Нужные изменения
-            описаны в INTEGRATION_REQUIREMENTS.md.
+            Назначьте шесть станций в разделе «Оборудование» под учётной записью
+            администратора. Для настройки оставьте приём на паузе.
           </span>
         </div>
       </Panel>
@@ -743,7 +830,7 @@ const scenarios = [
   ["delayed", "Задержка прибытия"],
   ["reset", "Reset Arduino"],
   ["disconnect", "Потеря USB"],
-  ["sensor_failure", "Отказ датчика"],
+  ["timer_failure", "Отказ таймера"],
   ["fault", "Hardware fault"],
   ["e_stop", "E-stop"],
 ] as const;
@@ -790,7 +877,7 @@ function Diagnostics({
         >
           <p className="panel-copy">
             Симуляция изолирована от production telemetry. Сценарии ACK и
-            датчика применяются к следующему движению.
+            таймера применяются к следующему движению.
           </p>
           <div className="actions">
             <button
@@ -882,6 +969,16 @@ function SettingsPage({
             onChange={(e) => patch("backendUrl", e.target.value)}
           />
         </label>
+        {import.meta.env.DEV && (
+          <label className="check-field">
+            <input
+              type="checkbox"
+              checked={settings.allowLoopbackHttp}
+              onChange={(e) => patch("allowLoopbackHttp", e.target.checked)}
+            />
+            Разрешить HTTP для localhost в режиме разработки
+          </label>
+        )}
         <label className="field">
           Serial baud
           <select
@@ -902,12 +999,13 @@ function SettingsPage({
           Автоподключение сохранённого COM-порта
         </label>
         <label className="field">
-          Столики 1–6 → физические станции
+          Станции в порядке номеров столиков · назначаются в админке
           <div className="mapping">
             {settings.stationMapping.map((v, i) => (
               <input
                 key={i}
-                aria-label={`Станция для столика ${i + 1}`}
+                aria-label={`Станция по порядку ${i + 1}`}
+                disabled={s.enrolled}
                 type="number"
                 min={1}
                 max={6}
@@ -1171,7 +1269,7 @@ export default function App() {
           ) : page === "Устройства" ? (
             <Devices s={s} act={act} />
           ) : page === "Конвейер" ? (
-            <Conveyor s={s} act={act} />
+            <Conveyor key={s.sessionId} s={s} act={act} />
           ) : page === "Кнопки" ? (
             <Buttons s={s} act={act} />
           ) : page === "Подключения" ? (

@@ -1,4 +1,23 @@
+# Проверки TIMED_CONVEYOR
+
+Из корня Gateway выполните `cargo test --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `npm test` и `npm run desktop:build`. Тесты HTTP используют локальный wiremock. Supervisor проверяет reset во время калибровки, потерю ACK, кнопки во время движения и отсутствие повторной отправки. Сценарий device_workflow использует реальный HTTP-клиент и SQLite с имитацией Serial.
+
+Нативный тест скетча запускается из Developer PowerShell for Visual Studio с доступным cl.exe. Укажите путь к заголовкам ArduinoJson 6.21.5. Команда не обращается к плате.
+
+```powershell
+$lib = '.\artifacts\arduino\user\libraries\ArduinoJson\src'
+cl /nologo /EHsc /std:c++17 /I firmware\tests /I $lib firmware\tests\timed.cpp /Fo:target\timed.obj /Fe:target\timed.exe
+.\target\timed.exe
+```
+
+В тесте управляемые часы, GPIO и Serial. Размер JsonDocument увеличен под широкие слоты x64. Тест проверяет все станции и кнопки, debounce, PING со STATUS, HOME, границы времени, повторы, E-stop, сбои связи и конфликт команд. [Сборка под AVR и порядок проверки на стенде](../firmware/arduino/README.md) выполняются отдельно. Нативный тест не измеряет стек Uno, ток, выбег и срабатывание реальной аварийной цепи.
+
+## Архив
+
 # Отчёт проверки — 2026-11-24
+
+> Ниже исторический отчёт о сенсорной версии. Для TIMED_CONVEYOR используйте [инструкцию стенда](../firmware/arduino/README.md), [актуальный протокол](SERIAL_PROTOCOL.md) и [контракт](HARDWARE_V1.md).
+
 
 ## Фактически выполнено
 

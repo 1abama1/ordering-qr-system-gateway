@@ -53,6 +53,9 @@ pub enum ConveyorState {
     Ready,
     Moving,
     Arrived,
+    AwaitingHome,
+    TimedDone,
+    Calibrating,
     Fault,
     EStop,
     NeedsInspection,
@@ -117,6 +120,8 @@ pub struct CommandExecutionResult {
     pub command_id: CommandId,
     pub version: u32,
     pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub station: Option<u8>,
     pub occurred_at: DateTime<Utc>,
 }
 impl CommandExecutionResult {
@@ -127,6 +132,7 @@ impl CommandExecutionResult {
             command_id: id,
             version: 1,
             kind: kind.into(),
+            station: None,
             occurred_at: Utc::now(),
         }
     }
@@ -203,6 +209,8 @@ pub struct GatewayStatus {
     pub capabilities: Vec<String>,
     pub session_id: Uuid,
     pub position: Option<u8>,
+    pub home_confirmed: bool,
+    pub estimated_position: Option<u8>,
     pub active_command: Option<Uuid>,
     pub fault: Option<String>,
     pub backend_connected: bool,
@@ -229,6 +237,8 @@ impl Default for GatewayStatus {
             capabilities: vec![],
             session_id: Uuid::new_v4(),
             position: None,
+            home_confirmed: false,
+            estimated_position: None,
             active_command: None,
             fault: None,
             backend_connected: false,

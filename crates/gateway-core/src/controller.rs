@@ -8,10 +8,15 @@ pub struct Execution {
     pub ack_deadline: u64,
     pub move_deadline: u64,
     pub acked: bool,
+    pub moving: bool,
 }
 pub struct ConveyorController {
     pub state: ConveyorState,
     pub position: Option<u8>,
+    pub timed: bool,
+    pub home_confirmed: bool,
+    pub estimated_position: Option<u8>,
+    home_requested: bool,
     pub safe: bool,
     pub active: Option<Execution>,
     pub inspection: bool,
@@ -23,6 +28,10 @@ impl Default for ConveyorController {
         Self {
             state: ConveyorState::Disconnected,
             position: None,
+            timed: false,
+            home_confirmed: false,
+            estimated_position: None,
+            home_requested: false,
             safe: false,
             active: None,
             inspection: false,
@@ -32,21 +41,47 @@ impl Default for ConveyorController {
     }
 }
 impl ConveyorController {
+    fn forget_position(&mut self) {
+        self.position = None;
+        self.estimated_position = None;
+        self.home_confirmed = false;
+        self.home_requested = false;
+        self.stationary_verified = false;
+    }
+    fn known_start(&self) -> bool {
+        if self.timed {
+            self.home_confirmed
+        } else {
+            self.position.is_some()
+        }
+    }
+    pub fn confirm_home(&mut self) -> Result<Frame> {
+        if !self.timed
+            || self.active.is_some()
+            || !self.safe
+            || !self.stationary_verified
+            || self.home_confirmed
+            || self.home_requested
+        {
+            return Err(Error::Safety("stationary timed controller required"));
+        }
+        self.home_requested = true;
+        Ok(Frame::ConfirmHome { v: 1 })
+    }
     pub fn connected(&mut self) {
         self.state = ConveyorState::Initializing;
         self.safe = false;
-        self.position = None;
-        self.stationary_verified = false;
+        self.forget_position();
     }
     pub fn ready(&self) -> bool {
         matches!(self.state, ConveyorState::Ready | ConveyorState::Arrived)
             && self.safe
             && !self.inspection
             && self.active.is_none()
-            && self.position.is_some()
+            && self.known_start()
     }
     pub fn start(&mut self, id: Uuid, target: u8, now: u64) -> Result<Frame> {
-        if !self.ready() || !(1..=6).contains(&target) {
+        if id.is_nil() || !self.ready() || !(1..=6).contains(&target) {
             return Err(Error::Safety("controller is not ready"));
         }
         self.active = Some(Execution {
@@ -55,11 +90,11 @@ impl ConveyorController {
             ack_deadline: now + 2000,
             move_deadline: now + 15000,
             acked: false,
+            moving: false,
         });
         self.state = ConveyorState::Moving;
         self.safe = false;
-        self.position = None;
-        self.stationary_verified = false;
+        self.forget_position();
         Ok(Frame::MoveTo {
             v: 1,
             command_id: id,
@@ -69,8 +104,7 @@ impl ConveyorController {
     pub fn uncertain(&mut self, reason: &str) -> Option<CommandExecutionResult> {
         self.inspection = true;
         self.safe = false;
-        self.position = None;
-        self.stationary_verified = false;
+        self.forget_position();
         self.state = ConveyorState::NeedsInspection;
         self.fault = Some(reason.into());
         self.active
@@ -82,7 +116,7 @@ impl ConveyorController {
             return self.uncertain("USB_LOST_DURING_MOTION");
         }
         self.safe = false;
-        self.position = None;
+        self.forget_position();
         self.state = if self.inspection {
             ConveyorState::NeedsInspection
         } else {
@@ -100,6 +134,39 @@ impl ConveyorController {
                     }
                 }
             }
+            Frame::Moving { command_id, .. } => {
+                if let Some(a) = &mut self.active {
+                    if a.id == *command_id && a.acked {
+                        if a.moving {
+                            return None;
+                        }
+                        a.moving = true;
+                        return Some(CommandExecutionResult::new(a.id, "MOVING"));
+                    }
+                }
+                return self.uncertain("UNEXPECTED_MOVING");
+            }
+            Frame::TimedDone {
+                command_id,
+                station,
+                ..
+            } => {
+                if !self.timed
+                    || !self
+                        .active
+                        .as_ref()
+                        .is_some_and(|a| a.id == *command_id && a.target == *station && a.moving)
+                {
+                    return self.uncertain("TIMED_DONE_MISMATCH");
+                }
+                self.active = None;
+                self.estimated_position = Some(*station);
+                self.state = ConveyorState::TimedDone;
+                let mut event = CommandExecutionResult::new(*command_id, "TIMED_DONE");
+                event.station = Some(*station);
+                return Some(event);
+            }
+            Frame::Arrived { .. } if self.timed => return self.uncertain("UNEXPECTED_ARRIVAL"),
             Frame::Arrived {
                 command_id,
                 station,
@@ -136,8 +203,41 @@ impl ConveyorController {
                     if *state == ConveyorState::Moving && *command_id == Some(a.id) {
                         return None;
                     }
-                    // STATUS alone cannot complete a movement: only sensor ARRIVED can.
+                    // STATUS alone cannot complete a movement: require correlated completion.
                     return self.uncertain("STATUS_DURING_UNRESOLVED_MOTION");
+                }
+                if self.timed {
+                    let confirmed = self.home_requested || self.home_confirmed;
+                    self.forget_position();
+                    self.safe = *safe;
+                    if command_id.is_some() {
+                        return self.uncertain("UNOWNED_MOTION");
+                    }
+                    match state {
+                        ConveyorState::Ready if confirmed && *safe && station.is_none() => {
+                            self.home_confirmed = true;
+                            self.stationary_verified = true;
+                        }
+                        ConveyorState::AwaitingHome if station.is_none() => {
+                            self.stationary_verified = *safe
+                        }
+                        ConveyorState::TimedDone if station.is_some() => {
+                            self.estimated_position = *station;
+                            self.stationary_verified = *safe;
+                        }
+                        ConveyorState::Fault | ConveyorState::EStop => {
+                            self.inspection = true;
+                            self.state = *state;
+                            return None;
+                        }
+                        _ => return self.uncertain("INVALID_TIMED_STATE"),
+                    }
+                    self.state = if self.inspection {
+                        ConveyorState::NeedsInspection
+                    } else {
+                        *state
+                    };
+                    return None;
                 }
                 self.position = *station;
                 self.safe = *safe;
@@ -182,11 +282,11 @@ impl ConveyorController {
         if self.active.is_some()
             || !self.safe
             || !self.stationary_verified
-            || self.position.is_none()
+            || !self.known_start()
             || matches!(self.state, ConveyorState::EStop | ConveyorState::Moving)
         {
             return Err(Error::Safety(
-                "fresh stationary safe sensor STATUS required",
+                "fresh safe STATUS and verified start required",
             ));
         }
         self.inspection = false;

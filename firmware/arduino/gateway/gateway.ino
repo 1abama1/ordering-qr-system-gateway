@@ -9,9 +9,19 @@ char input[MAX_FRAME+1];
 char output[MAX_FRAME+1];
 size_t inputSize=0, outputSize=0, outputOffset=0;
 bool discarding=false, handshaken=false, moving=false, movingNotice=false;
-uint32_t sequence=0, lastHost=0, moveStarted=0, sensorChanged=0;
-uint8_t position=0, rawPosition=0, target=0;
+uint32_t sequence=0, lastHost=0, moveStarted=0;
+uint16_t durationMs=0;
+bool home=false, doneNotice=false, statusPending=false;
+uint8_t target=0;
 char commandId[37]="";
+// Bounded extra replay guard. Gateway SQLite is authoritative across resets.
+uint32_t recent[8]={};
+uint8_t recentIndex=0;
+uint32_t fingerprint(const char *id) {
+  uint32_t h=2166136261UL;
+  while(*id) {h^=(uint8_t)*id++;h*=16777619UL;}
+  return h ? h : 1;
+}
 const __FlashStringHelper *fault=nullptr;
 const __FlashStringHelper *pendingFault=nullptr;
 bool emergencyLatched=false;
@@ -29,7 +39,7 @@ bool outputFree() { return outputSize==0; }
 void queue(JsonDocument &doc) {
   if(!outputFree()) return; // bounded: input events may drop; seq exposes gaps
   size_t size=measureJson(doc);
-  if(size>MAX_FRAME) return;
+  if(doc.overflowed() || size>MAX_FRAME) return;
   outputSize=serializeJson(doc,output,sizeof(output));
   output[outputSize++]='\n'; outputOffset=0;
 }
@@ -44,19 +54,23 @@ void pumpOutput() {
 void simple(const __FlashStringHelper *type) {
   StaticJsonDocument<128> doc;doc[F("v")]=1;doc[F("t")]=type;queue(doc);
 }
-void execution(const __FlashStringHelper *type,bool arrived=false) {
+void execution(const __FlashStringHelper *type,bool withStation=false) {
   StaticJsonDocument<192> doc;doc[F("v")]=1;doc[F("t")]=type;doc[F("commandId")]=commandId;
-  if(arrived) doc[F("station")]=target;
+  if(withStation) doc[F("station")]=target;
   queue(doc);
 }
 void trip(const __FlashStringHelper *code) {
-  hardware.stop();moving=false;movingNotice=false;fault=code;pendingFault=code;
+  hardware.stop();moving=false;movingNotice=false;home=false;target=0;doneNotice=false;fault=code;pendingFault=code;
 }
 void status() {
+  // PING and STATUS can arrive in one USB packet. Preserve the observation
+  // request even when the single TX buffer is still sending PONG.
+  statusPending=!outputFree();
+  if(statusPending) return;
   StaticJsonDocument<192> doc;doc[F("v")]=1;doc[F("t")]=F("STATE");
-  doc[F("state")]=hardware.emergency()?F("E_STOP"):moving?F("MOVING"):fault?F("FAULT"):F("READY");
-  if(position) doc[F("station")]=position;else doc[F("station")]=nullptr;
-  doc[F("safe")]=hardware.configured() && !hardware.emergency() && !moving && position>0;
+  doc[F("state")]=hardware.emergency()?F("E_STOP"):moving?F("MOVING"):fault?F("FAULT"):home?F("READY"):target?F("TIMED_DONE"):F("AWAITING_HOME");
+  if(!moving && target) doc[F("station")]=target;else doc[F("station")]=nullptr;
+  doc[F("safe")]=hardware.configured() && !hardware.emergency() && !moving;
   if(moving) doc[F("commandId")]=commandId;else doc[F("commandId")]=nullptr;
   queue(doc);
 }
@@ -81,31 +95,45 @@ void processLine() {
   if(strcmp_P(type,PSTR("HELLO"))==0) {
     if(request.size()!=3 || !validNonce(request[F("nonce")])) {trip(F("INVALID_HELLO"));return;}
     if(moving) trip(F("HOST_RECONNECTED"));
+    home=false;target=0;doneNotice=false;
     if(!outputFree())return;
-    StaticJsonDocument<224> doc;doc[F("v")]=1;doc[F("t")]=F("HELLO_ACK");doc[F("nonce")]=request[F("nonce")].as<const char*>();doc[F("fw")]=F("1.0.0");
-    JsonArray capabilities=doc.createNestedArray(F("cap"));capabilities.add(F("BUTTONS"));capabilities.add(F("CONVEYOR"));queue(doc);
-    handshaken=true;sequence=0;eventHead=0;eventCount=0;lastHost=millis();pendingFault=fault;return;
+    StaticJsonDocument<224> doc;doc[F("v")]=1;doc[F("t")]=F("HELLO_ACK");doc[F("nonce")]=request[F("nonce")].as<const char*>();doc[F("fw")]=F("1.0.1");
+    JsonArray capabilities=doc.createNestedArray(F("cap"));capabilities.add(F("BUTTONS"));capabilities.add(F("CONVEYOR"));capabilities.add(F("TIMED_CONVEYOR"));queue(doc);
+    handshaken=true;statusPending=false;sequence=0;eventHead=0;eventCount=0;lastHost=millis();pendingFault=fault;return;
   }
   if(!handshaken)return;
   if(strcmp_P(type,PSTR("PING"))==0 && request.size()==2) {lastHost=millis();simple(F("PONG"));return;}
   if(strcmp_P(type,PSTR("STATUS"))==0 && request.size()==2) {status();return;}
   if(strcmp_P(type,PSTR("STOP"))==0 && request.size()==2) {trip(F("STOPPED"));return;}
   if(strcmp_P(type,PSTR("RESET_FAULT"))==0 && request.size()==2) {
-    if(hardware.configured()&&!hardware.emergency()&&!moving&&position>0) {fault=nullptr;pendingFault=nullptr;emergencyLatched=false;status();}
+    if(hardware.configured()&&!hardware.emergency()&&!moving) {home=false;target=0;doneNotice=false;fault=nullptr;pendingFault=nullptr;emergencyLatched=false;status();}
     else trip(F("UNSAFE_RESET"));return;
   }
-  if(strcmp_P(type,PSTR("MOVE_TO"))!=0 || request.size()!=4 || !canonicalUuid(request[F("commandId")]) || !request[F("station")].is<unsigned int>()) {trip(F("INVALID_COMMAND"));return;}
+  if(strcmp_P(type,PSTR("CONFIRM_HOME"))==0 && request.size()==2) {
+    if(fault || moving || !hardware.configured() || hardware.emergency() || doneNotice) {trip(F("UNSAFE_HOME"));return;}
+    home=true;target=0;status();return;
+  }
+  bool test=strcmp_P(type,PSTR("TEST_TO"))==0;
+  if((!test && strcmp_P(type,PSTR("MOVE_TO"))!=0) || request.size()!=(test?5:4) || !canonicalUuid(request[F("commandId")]) || !request[F("station")].is<unsigned int>()) {trip(F("INVALID_COMMAND"));return;}
   const char *id=request[F("commandId")];
   unsigned int requested=request[F("station")];
   if(requested<1 || requested>6) {trip(F("INVALID_STATION"));return;}
-  if(strcmp(id,commandId)==0) {execution(F("ACK"));return;} // never energize on replay
+  if(strcmp(id,commandId)==0) {if(moving && requested==target) execution(F("ACK"));else trip(F("DUPLICATE_ID"));return;} // never energize on replay
+  uint32_t hash=fingerprint(id);
+  for(uint8_t i=0;i<8;i++) if(recent[i]==hash) {trip(F("DUPLICATE_ID"));return;}
   if(moving) {trip(F("CONFLICTING_MOTION"));return;}
-  if(fault || !hardware.configured() || hardware.emergency() || position==0) {trip(F("NOT_READY"));return;}
+  if(fault || !hardware.configured() || hardware.emergency() || !home) {trip(F("NOT_READY"));return;}
+  if(test && !request[F("durationMs")].is<unsigned int>()) {trip(F("INVALID_DURATION"));return;}
+  durationMs=test?request[F("durationMs")].as<unsigned int>():STATION_MS[requested-1];
+  if(durationMs<100 || durationMs>=MOVE_TIMEOUT_MS) {trip(F("INVALID_DURATION"));return;}
   if(!outputFree())return; // no motion without ability to queue ACK
   strncpy(commandId,id,sizeof(commandId));target=(uint8_t)requested;
-  execution(F("ACK"));lastHost=millis();
-  if(position==target) {moving=false;movingNotice=false;return;} // arrival emitted below from sensor
-  if(!hardware.move(position,target)) {trip(F("DRIVER_NOT_READY"));return;}
+  execution(F("ACK"));
+  if(outputFree()) {trip(F("ACK_FAILED"));return;}
+  recent[recentIndex++ % 8]=hash;
+  lastHost=millis();
+  home=false;
+  if(!hardware.move()) {trip(F("DRIVER_NOT_READY"));return;}
   moving=true;movingNotice=true;moveStarted=millis();
 }
 void setup() {
@@ -126,18 +154,20 @@ void loop() {
 #endif
   uint32_t now=millis();
   if(hardware.emergency() && !emergencyLatched) {trip(F("E_STOP"));emergencyLatched=true;}
-  bool conflict=false;uint8_t sensed=hardware.sensedPosition(conflict);
-  if(conflict) trip(F("SENSOR_CONFLICT"));
-  if(sensed!=rawPosition) {rawPosition=sensed;sensorChanged=now;position=0;}
-  if((uint32_t)(now-sensorChanged)>=SENSOR_STABLE_MS)position=rawPosition;
-  if(moving && (uint32_t)(now-lastHost)>HOST_TIMEOUT_MS)trip(F("HOST_TIMEOUT"));
-  if(moving && (uint32_t)(now-moveStarted)>MOVE_TIMEOUT_MS)trip(F("POSITION_TIMEOUT"));
-  if(moving && position==target) {hardware.stop();moving=false;movingNotice=false;}
+  if(handshaken && (uint32_t)(now-lastHost)>=HOST_TIMEOUT_MS) {
+    trip(F("HOST_TIMEOUT"));handshaken=false;
+  }
+  if(moving) {
+    uint32_t elapsed=now-moveStarted;
+    if(elapsed>=MOVE_TIMEOUT_MS) trip(F("MOVE_TIMEOUT"));
+    else if(elapsed>=durationMs) {hardware.stop();moving=false;doneNotice=true;}
+  }
   pumpOutput();
   if(outputFree() && pendingFault) {
     StaticJsonDocument<128> doc;doc[F("v")]=1;doc[F("t")]=F("FAULT");doc[F("code")]=pendingFault;queue(doc);pendingFault=nullptr;
   } else if(outputFree() && movingNotice) {execution(F("MOVING"));movingNotice=false;}
-  else if(outputFree() && !moving && !fault && commandId[0] && target>0 && position==target) {execution(F("ARRIVED"),true);target=0;}
+  else if(outputFree() && doneNotice) {execution(F("TIMED_DONE"),true);doneNotice=false;}
+  else if(outputFree() && statusPending && handshaken) status();
   // Bound serial work each iteration so input floods cannot starve safety checks.
   uint8_t budget=32;
   while(budget-- && Serial.available()) {

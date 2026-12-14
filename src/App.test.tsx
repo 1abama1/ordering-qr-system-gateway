@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import App, { ButtonPad } from "./App";
+import App, { ButtonPad, Conveyor } from "./App";
 import { statusSchema, type Status } from "./api";
 import { useUi } from "./store";
 const status: Status = {
@@ -13,6 +13,8 @@ const status: Status = {
   capabilities: ["BUTTONS", "CONVEYOR"],
   sessionId: "session",
   position: 1,
+  homeConfirmed: false,
+  estimatedPosition: null,
   activeCommand: null,
   fault: null,
   backendConnected: false,
@@ -94,4 +96,41 @@ describe("hardware controls", () => {
     fireEvent.click(screen.getByRole("button", { name: "Диагностика" }));
     expect(useUi.getState().page).toBe("Диагностика");
   });
+});
+
+it("separates local HOME from all six confirmed timed tests", () => {
+  HTMLDialogElement.prototype.showModal = function () {
+    this.open = true;
+  };
+  const act = vi.fn();
+  const device: Status = {
+    ...status,
+    simulation: false,
+    position: null,
+    state: "AWAITING_HOME",
+    safe: false,
+    capabilities: [...status.capabilities, "TIMED_CONVEYOR"],
+  };
+  const { rerender } = render(<Conveyor s={device} act={act} />);
+  fireEvent.click(screen.getByRole("button", { name: "Подтвердить HOME" }));
+  expect(act).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Подтверждаю" }));
+  expect(act).toHaveBeenCalledWith({ type: "confirm_home", confirmed: true });
+  expect(screen.getByRole("button", { name: "Тест 1" })).toBeDisabled();
+  rerender(
+    <Conveyor
+      s={{ ...device, state: "READY", homeConfirmed: true, safe: true }}
+      act={act}
+    />,
+  );
+  for (const [i, ms] of [2000, 2000, 5000, 5000, 8000, 8000].entries()) {
+    fireEvent.click(screen.getByRole("button", { name: "Тест " + (i + 1) }));
+    fireEvent.click(screen.getByRole("button", { name: "Подтверждаю" }));
+    expect(act).toHaveBeenLastCalledWith({
+      type: "calibrate",
+      station: i + 1,
+      duration_ms: ms,
+      confirmed: true,
+    });
+  }
 });

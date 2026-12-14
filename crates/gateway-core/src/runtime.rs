@@ -22,18 +22,45 @@ use uuid::Uuid;
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum UiAction {
-    Connect { port: String },
+    Connect {
+        port: String,
+    },
     Disconnect {},
-    Simulation { enabled: bool },
-    Simulate { control: SimControl },
-    ManualMove { station: u8, confirmed: bool },
+    Simulation {
+        enabled: bool,
+    },
+    Simulate {
+        control: SimControl,
+    },
+    ConfirmHome {
+        confirmed: bool,
+    },
+    Calibrate {
+        station: u8,
+        duration_ms: u16,
+        confirmed: bool,
+    },
+    ManualMove {
+        station: u8,
+        confirmed: bool,
+    },
     Stop {},
-    ResetFault { confirmed: bool },
-    Inspect { confirmed: bool },
-    Pause { paused: bool },
+    ResetFault {
+        confirmed: bool,
+    },
+    Inspect {
+        confirmed: bool,
+    },
+    Pause {
+        paused: bool,
+    },
     ReconnectBackend {},
-    Enroll { code: String },
-    SaveSettings { settings: Settings },
+    Enroll {
+        code: String,
+    },
+    SaveSettings {
+        settings: Settings,
+    },
     Shutdown {},
 }
 type Reply = oneshot::Sender<Result<()>>;
@@ -223,8 +250,9 @@ impl HardwareActor {
     }
     fn publish(&mut self) {
         self.status.state = self.controller.state;
-        self.status.safe = self.controller.safe
-            && !self.controller.inspection
+        self.status.home_confirmed = self.controller.home_confirmed;
+        self.status.estimated_position = self.controller.estimated_position;
+        self.status.safe = self.controller.ready()
             && self
                 .fresh_status
                 .is_some_and(|observed| observed.elapsed() < Duration::from_secs(6));
@@ -353,6 +381,7 @@ impl HardwareActor {
             self.status.handshake_complete = true;
             self.status.firmware = Some(fw.clone());
             self.status.capabilities = cap.clone();
+            self.controller.timed = cap.iter().any(|c| c == "TIMED_CONVEYOR");
             self.retry = 0;
             self.write(Frame::Status { v: 1 }).await?;
             self.log("info", "Handshake завершён; запрошен физический STATUS");
@@ -397,14 +426,40 @@ impl HardwareActor {
             if matches!(frame, Frame::State { .. }) {
                 self.fresh_status = Some(Instant::now());
             }
+            let unowned = self.controller.active.is_none()
+                && matches!(
+                    frame,
+                    Frame::Moving { .. }
+                        | Frame::State {
+                            state: ConveyorState::Moving,
+                            ..
+                        }
+                );
             if let Some(result) = self.controller.frame(&frame) {
+                let stop = result.kind == "NEEDS_INSPECTION";
+                let done = result.kind == "TIMED_DONE";
                 self.record(result)?;
+                if stop && !matches!(frame, Frame::Fault { .. }) {
+                    self.write(Frame::Stop { v: 1 }).await?;
+                } else if done {
+                    self.last_status = Instant::now();
+                    self.write(Frame::Status { v: 1 }).await?;
+                }
+            }
+            if unowned {
+                self.write(Frame::Stop { v: 1 }).await?;
             }
             if self.controller.inspection {
                 self.store.put("inspection", "true")?;
             }
         }
         Ok(())
+    }
+    fn fresh(&self) -> bool {
+        self.status.handshake_complete
+            && self
+                .fresh_status
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(6))
     }
     async fn remote(&mut self, command: RemoteCommand) -> Result<()> {
         command.validate(
@@ -419,6 +474,7 @@ impl HardwareActor {
         if self.status.simulation
             || self.status.paused
             || !self.status.backend_connected
+            || !self.fresh()
             || !self.controller.ready()
             || self.pending.is_some()
         {
@@ -445,18 +501,30 @@ impl HardwareActor {
             || self.status.paused
             || self.status.simulation
             || !self.status.backend_connected
+            || !self.fresh()
             || !self.controller.ready()
             || command.expires_at <= Utc::now()
         {
             return self.record(CommandExecutionResult::new(command.command_id, "REJECTED"));
         }
-        self.move_to(command.command_id, command.target_station)
+        self.move_to(command.command_id, command.target_station, None)
             .await
     }
-    async fn move_to(&mut self, id: Uuid, station: u8) -> Result<()> {
+    async fn move_to(&mut self, id: Uuid, station: u8, test_ms: Option<u16>) -> Result<()> {
         let frame =
             self.controller
                 .start(id, station, self.started.elapsed().as_millis() as u64)?;
+        let frame = if let Some(duration_ms) = test_ms {
+            self.controller.state = ConveyorState::Calibrating;
+            Frame::TestTo {
+                v: 1,
+                command_id: id,
+                station,
+                duration_ms,
+            }
+        } else {
+            frame
+        };
         // Durable SENT before serial write. A crash on either side of write is uncertain, never replayed.
         self.record(CommandExecutionResult::new(id, "SENT"))?;
         if let Err(e) = self.write(frame).await {
@@ -512,15 +580,60 @@ impl HardwareActor {
                         .map_err(|_| Error::Unavailable)
                 }
             }
-            UiAction::ManualMove { station, confirmed } => {
-                if !confirmed || !self.status.simulation {
+            UiAction::ConfirmHome { confirmed } => {
+                if !confirmed || !self.fresh() || self.pending.is_some() {
                     Err(Error::Safety(
-                        "manual motion is available only in simulator with confirmation",
+                        "explicit local HOME confirmation and fresh STATUS required",
+                    ))
+                } else {
+                    let frame = self.controller.confirm_home()?;
+                    if let Err(e) = self.write(frame).await {
+                        self.disconnect().await?;
+                        return Err(e);
+                    }
+                    Ok(())
+                }
+            }
+            UiAction::Calibrate {
+                station,
+                duration_ms,
+                confirmed,
+            } => {
+                if !confirmed
+                    || !self.status.paused
+                    || !self.controller.timed
+                    || !self.fresh()
+                    || !self.controller.ready()
+                    || self.pending.is_some()
+                    || !(1..=6).contains(&station)
+                    || !(100..14000).contains(&duration_ms)
+                    || (!self.status.simulation
+                        && self.status.enrolled
+                        && !self.status.backend_connected)
+                {
+                    Err(Error::Safety(
+                        "pause intake, verify HOME, station and test duration first",
+                    ))
+                } else {
+                    let id = Uuid::new_v4();
+                    self.store.receive(id, true)?; // local only, never publish as an order
+                    self.move_to(id, station, Some(duration_ms)).await
+                }
+            }
+            UiAction::ManualMove { station, confirmed } => {
+                if !confirmed
+                    || !self.status.simulation
+                    || !self.fresh()
+                    || !self.controller.ready()
+                    || !(1..=6).contains(&station)
+                {
+                    Err(Error::Safety(
+                        "confirmed simulator move requires a ready controller",
                     ))
                 } else {
                     let id = Uuid::new_v4();
                     self.store.receive(id, true)?;
-                    self.move_to(id, station).await
+                    self.move_to(id, station, None).await
                 }
             }
             UiAction::Stop {} => {
@@ -536,13 +649,17 @@ impl HardwareActor {
                     || !self.status.handshake_complete
                     || self.controller.active.is_some()
                     || !self.controller.safe
-                    || self.controller.position.is_none()
+                    || (!self.controller.timed && self.controller.position.is_none())
+                    || self.pending.is_some()
+                    || self.controller.state == ConveyorState::EStop
                     || !self
                         .fresh_status
                         .is_some_and(|t| t.elapsed() < Duration::from_secs(6))
                 {
-                    Err(Error::Safety("fault reset needs confirmed stationary sensors, released E-stop and fresh STATUS"))
+                    Err(Error::Safety("fault reset needs confirmed stationary hardware, released E-stop and fresh STATUS"))
                 } else {
+                    self.fresh_status = None;
+                    self.controller.uncertain("RESET_PENDING");
                     self.write(Frame::ResetFault { v: 1 }).await?;
                     self.write(Frame::Status { v: 1 }).await
                 }
@@ -564,8 +681,13 @@ impl HardwareActor {
                 }
             }
             UiAction::Pause { paused } => {
-                if !paused && self.status.simulation {
-                    Err(Error::Safety("production intake disabled in simulator"))
+                if !paused
+                    && (self.status.simulation
+                        || self.controller.state == ConveyorState::Calibrating)
+                {
+                    Err(Error::Safety(
+                        "production intake disabled during simulation or calibration",
+                    ))
                 } else {
                     self.status.paused = paused;
                     Ok(())

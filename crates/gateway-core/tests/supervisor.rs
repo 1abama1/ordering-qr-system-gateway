@@ -38,7 +38,12 @@ async fn simulator_buttons_motion_loss_reconnect_inspection_and_shutdown() {
         .execute(UiAction::Simulation { enabled: true })
         .await
         .expect("sim");
-    wait(&handle, |s| s.state == ConveyorState::Ready).await;
+    wait(&handle, |s| s.state == ConveyorState::AwaitingHome).await;
+    handle
+        .execute(UiAction::ConfirmHome { confirmed: true })
+        .await
+        .expect("home");
+    wait(&handle, |s| s.home_confirmed).await;
     for button in [HardwareButton::Up, HardwareButton::Yes] {
         handle
             .execute(UiAction::Simulate {
@@ -83,8 +88,37 @@ async fn simulator_buttons_motion_loss_reconnect_inspection_and_shutdown() {
         })
         .await
         .expect("move");
-    wait(&handle, |s| s.state == ConveyorState::Arrived).await;
-    assert_eq!(handle.snapshot().position, Some(4));
+    wait(&handle, |s| s.state == ConveyorState::Moving).await;
+    handle
+        .execute(UiAction::Simulate {
+            control: SimControl::Button {
+                button: HardwareButton::Left,
+            },
+        })
+        .await
+        .expect("button during motion");
+    wait(&handle, |s| {
+        s.statistics.button_events == before + 14 && s.state == ConveyorState::Moving
+    })
+    .await;
+    wait(&handle, |s| s.state == ConveyorState::TimedDone).await;
+    assert_eq!(handle.snapshot().position, None);
+    assert_eq!(handle.snapshot().estimated_position, Some(4));
+    assert!(!handle.snapshot().safe);
+    assert!(handle
+        .execute(UiAction::ManualMove {
+            station: 1,
+            confirmed: true
+        })
+        .await
+        .is_err());
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    handle
+        .execute(UiAction::ConfirmHome { confirmed: true })
+        .await
+        .expect("home");
+    wait(&handle, |s| s.home_confirmed).await;
+
     handle
         .execute(UiAction::Simulate {
             control: SimControl::Scenario {
@@ -113,7 +147,16 @@ async fn simulator_buttons_motion_loss_reconnect_inspection_and_shutdown() {
         .execute(UiAction::Simulation { enabled: true })
         .await
         .expect("reconnect");
-    wait(&handle, |s| s.handshake_complete && s.position == Some(1)).await;
+    wait(&handle, |s| {
+        s.handshake_complete && s.state == ConveyorState::NeedsInspection
+    })
+    .await;
+    handle
+        .execute(UiAction::ConfirmHome { confirmed: true })
+        .await
+        .expect("home");
+    wait(&handle, |s| s.home_confirmed).await;
+
     assert_eq!(handle.snapshot().state, ConveyorState::NeedsInspection);
     assert!(handle
         .execute(UiAction::ManualMove {
@@ -142,4 +185,48 @@ fn ipc_rejects_arbitrary_serial_and_unknown_actions() {
     ] {
         assert!(serde_json::from_str::<UiAction>(text).is_err());
     }
+}
+
+#[tokio::test]
+async fn reset_during_calibration_latches_inspection_without_replay() {
+    let temp = tempfile::tempdir().unwrap();
+    let (handle, task) =
+        GatewaySupervisor::start(temp.path().join("reset.db"), Arc::new(EmptyVault)).unwrap();
+    handle
+        .execute(UiAction::Simulation { enabled: true })
+        .await
+        .unwrap();
+    wait(&handle, |s| s.state == ConveyorState::AwaitingHome).await;
+    handle
+        .execute(UiAction::ConfirmHome { confirmed: true })
+        .await
+        .unwrap();
+    wait(&handle, |s| s.safe).await;
+    let old = handle.snapshot().session_id;
+    handle
+        .execute(UiAction::Calibrate {
+            station: 6,
+            duration_ms: 8000,
+            confirmed: true,
+        })
+        .await
+        .unwrap();
+    wait(&handle, |s| s.state == ConveyorState::Calibrating).await;
+    handle
+        .execute(UiAction::Simulate {
+            control: SimControl::Scenario {
+                kind: Scenario::Reset,
+            },
+        })
+        .await
+        .unwrap();
+    wait(&handle, |s| {
+        s.handshake_complete && s.session_id != old && s.state == ConveyorState::NeedsInspection
+    })
+    .await;
+    let s = handle.snapshot();
+    assert!(s.active_command.is_none() && !s.safe && !s.home_confirmed);
+    assert_eq!(s.history.iter().filter(|e| e.kind == "SENT").count(), 1);
+    handle.execute(UiAction::Shutdown {}).await.unwrap();
+    task.await.unwrap().unwrap();
 }

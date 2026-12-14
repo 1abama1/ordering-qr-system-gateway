@@ -236,7 +236,7 @@ impl BackendApiClient {
         let identified = s.usb_connected && s.handshake_complete;
         let firmware = s.firmware.as_deref().filter(|_| identified);
         let capabilities: &[String] = if identified { &s.capabilities } else { &[] };
-        let status = serde_json::json!({
+        let mut status = serde_json::json!({
             "contract": "hardware.v1",
             "deviceId": s.device_id,
             "sessionId": s.session_id,
@@ -255,6 +255,10 @@ impl BackendApiClient {
             "capabilities": capabilities,
             "supportedActions": ["MOVE_TO"],
         });
+        if capabilities.iter().any(|c| c == "TIMED_CONVEYOR") {
+            status["homeConfirmed"] = (s.home_confirmed && s.safe).into();
+            status["estimatedPosition"] = s.estimated_position.into();
+        }
         self.request(Method::POST, "api/device/heartbeat", Some(t), Some(status))
             .await?;
         Ok(())

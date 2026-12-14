@@ -1,6 +1,6 @@
 # Регистрация и секреты
 
-1. Backend должен сначала реализовать hardware.v1 (в существующем Spring Boot проекте его пока нет).
+1. Запустите Spring Boot с hardware.v1, ключом DEVICE_JWT_SECRET и миграциями до V4. В dev допускается явный выбор HTTP на loopback. В release требуется HTTPS.
 2. Оставьте intake на паузе, выключите simulation, убедитесь, что нет движения. Задайте HTTPS origin в Настройках при отключённом serial.
 3. ADMIN создаёт одноразовый pairing code на backend. Введите код в Подключения → Регистрация устройства.
 4. Gateway вызывает enroll и сохраняет идентичность и secret одним blob в Windows Credential Manager (`com.dastor.hardware-gateway`, user `device`). Ошибка записи делает регистрацию неуспешной; секрет не сохраняется в SQLite или React.

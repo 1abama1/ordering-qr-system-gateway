@@ -317,3 +317,118 @@ fn unsupported_firmware_and_ready_without_sensor_are_rejected() {
 proptest::proptest! {
  #[test]fn arbitrary_serial_input_does_not_panic(bytes in proptest::collection::vec(proptest::num::u8::ANY,0..16384)) {let mut codec=SerialProtocolCodec::default();for chunk in bytes.chunks(31) {let _frames=codec.feed(chunk);}let frames=codec.feed(b"\n{\"v\":1,\"t\":\"PONG\"}\n");proptest::prop_assert!(matches!(frames.last(),Some(Ok(Frame::Pong{..}))),"codec resynchronizes");}
 }
+
+fn timed_status(c: &mut ConveyorController, state: ConveyorState) {
+    c.frame(&Frame::State {
+        v: 1,
+        state,
+        station: None,
+        safe: true,
+        command_id: None,
+    });
+}
+fn timed_ready() -> ConveyorController {
+    let mut c = ConveyorController::default();
+    c.connected();
+    c.timed = true;
+    timed_status(&mut c, ConveyorState::AwaitingHome);
+    assert!(!c.ready());
+    assert_eq!(c.confirm_home().unwrap(), Frame::ConfirmHome { v: 1 });
+    assert!(!c.ready());
+    timed_status(&mut c, ConveyorState::Ready);
+    assert!(c.ready());
+    assert!(c.position.is_none());
+    c
+}
+
+#[test]
+fn each_timed_run_consumes_home_and_only_records_an_estimate() {
+    let mut c = timed_ready();
+    for station in 1..=6 {
+        let command_id = Uuid::new_v4();
+        assert!(c.start(command_id, 7, 0).is_err());
+        c.start(command_id, station, 0).unwrap();
+        assert!(!c.home_confirmed && c.confirm_home().is_err());
+        assert!(c.start(Uuid::new_v4(), 1, 0).is_err());
+        for (frame, kind) in [
+            (Frame::Ack { v: 1, command_id }, "ACKNOWLEDGED"),
+            (Frame::Moving { v: 1, command_id }, "MOVING"),
+            (
+                Frame::TimedDone {
+                    v: 1,
+                    command_id,
+                    station,
+                },
+                "TIMED_DONE",
+            ),
+        ] {
+            assert_eq!(c.frame(&frame).unwrap().kind, kind);
+        }
+        assert_eq!(c.estimated_position, Some(station));
+        assert!(c.position.is_none() && !c.ready());
+        c.frame(&Frame::State {
+            v: 1,
+            state: ConveyorState::TimedDone,
+            station: Some(station),
+            safe: true,
+            command_id: None,
+        });
+        assert!(!c.ready());
+        c.confirm_home().unwrap();
+        timed_status(&mut c, ConveyorState::Ready);
+        assert!(c.ready() && c.estimated_position.is_none());
+    }
+    c.disconnected();
+    c.connected();
+    timed_status(&mut c, ConveyorState::Ready);
+    assert!(!c.ready() && !c.home_confirmed);
+}
+
+#[test]
+fn timed_completion_requires_matching_motion_and_never_accepts_arrived() {
+    let command_id = Uuid::new_v4();
+    for frame in [
+        Frame::Arrived {
+            v: 1,
+            command_id,
+            station: 3,
+        },
+        Frame::TimedDone {
+            v: 1,
+            command_id,
+            station: 4,
+        },
+        Frame::TimedDone {
+            v: 1,
+            command_id: Uuid::new_v4(),
+            station: 3,
+        },
+        Frame::Fault {
+            v: 1,
+            code: "E_STOP".into(),
+        },
+        Frame::Fault {
+            v: 1,
+            code: "HOST_TIMEOUT".into(),
+        },
+    ] {
+        let mut c = timed_ready();
+        c.start(command_id, 3, 0).unwrap();
+        c.frame(&Frame::Ack { v: 1, command_id });
+        c.frame(&Frame::Moving { v: 1, command_id });
+        assert_eq!(c.frame(&frame).unwrap().kind, "NEEDS_INSPECTION");
+        assert!(!c.home_confirmed && !c.ready() && c.estimated_position.is_none());
+    }
+    let mut c = timed_ready();
+    c.start(command_id, 3, 0).unwrap();
+    assert_eq!(
+        c.frame(&Frame::TimedDone {
+            v: 1,
+            command_id,
+            station: 3
+        })
+        .unwrap()
+        .kind,
+        "NEEDS_INSPECTION"
+    );
+}

@@ -65,7 +65,7 @@ impl SerialConnector for Fixture {
 }
 async fn wait(handle: &GatewayHandle, predicate: impl Fn(&GatewayStatus) -> bool) {
     let mut status = handle.status.clone();
-    tokio::time::timeout(Duration::from_secs(8), async {
+    tokio::time::timeout(Duration::from_secs(12), async {
         loop {
             if predicate(&status.borrow()) {
                 break;
@@ -149,6 +149,12 @@ async fn authenticated_supervisor_routes_buttons_and_executes_duplicate_command_
         }),
     )
     .expect("start");
+    wait(&handle, |s| s.state == ConveyorState::AwaitingHome).await;
+    handle
+        .execute(UiAction::ConfirmHome { confirmed: true })
+        .await
+        .expect("home");
+    wait(&handle, |s| s.home_confirmed).await;
     wait(&handle, |s| {
         s.backend_connected && s.safe && s.browser_session_id == Some(browser)
     })
@@ -172,7 +178,7 @@ async fn authenticated_supervisor_routes_buttons_and_executes_duplicate_command_
     wait(&handle, |s| {
         s.history
             .iter()
-            .any(|e| e.command_id == id && e.kind == "ARRIVED")
+            .any(|e| e.command_id == id && e.kind == "TIMED_DONE")
     })
     .await;
     tokio::time::timeout(Duration::from_secs(16), async {
@@ -181,7 +187,7 @@ async fn authenticated_supervisor_routes_buttons_and_executes_duplicate_command_
             if requests.iter().any(|r| {
                 r.url.path().ends_with("/events")
                     && serde_json::from_slice::<serde_json::Value>(&r.body)
-                        .is_ok_and(|v| v["kind"] == "ARRIVED")
+                        .is_ok_and(|v| v["kind"] == "TIMED_DONE")
             }) {
                 break;
             }

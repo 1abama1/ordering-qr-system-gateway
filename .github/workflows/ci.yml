@@ -26,6 +26,8 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: dastor-gateway-windows-x64
+          if-no-files-found: error
+          overwrite: true
           path: |
             target/release/dastor-gateway.exe
             target/release/bundle/nsis/*-setup.exe
@@ -40,3 +42,42 @@ jobs:
       - run: arduino-cli core install arduino:avr@1.8.6
       - run: arduino-cli lib install ArduinoJson@6.21.5
       - run: arduino-cli compile --fqbn arduino:avr:uno firmware/arduino/gateway
+
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [windows, firmware]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dastor-gateway-windows-x64
+          path: build
+      - name: Publish Windows x64 release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="gateway-build-$GITHUB_RUN_NUMBER"
+          if [[ "$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null)" == false ]]; then
+            echo "Already published: $tag"
+            exit 0
+          fi
+
+          shopt -s globstar
+          cp build/**/dastor-gateway.exe dastor-gateway.exe
+          cp build/**/*-setup.exe dastor-gateway-setup.exe
+          test -s dastor-gateway.exe && test -s dastor-gateway-setup.exe || exit 1
+          sha256sum dastor-gateway*.exe > SHA256SUMS.txt
+
+          # A slow older build must not replace a newer release as Latest.
+          head_sha=$(gh api "repos/$GH_REPO/commits/main" --jq .sha)
+          latest=false
+          if [[ "$head_sha" == "$GITHUB_SHA" ]]; then latest=true; fi
+          gh release create "$tag" --target "$GITHUB_SHA" --latest="$latest" \
+            --title "DASTOR Gateway · Windows x64 · #$GITHUB_RUN_NUMBER" \
+            --notes "Для установки скачайте dastor-gateway-setup.exe. Для запуска без установки скачайте dastor-gateway.exe. Требуется WebView2. Коммит $GITHUB_SHA." \
+            dastor-gateway-setup.exe dastor-gateway.exe SHA256SUMS.txt

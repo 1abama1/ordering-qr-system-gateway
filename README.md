@@ -4,6 +4,12 @@ Windows desktop hardware agent: Rust + Tauri 2 + React/TypeScript. Отдель�
 
 [Стенд без датчиков положения](firmware/arduino/README.md) · [Serial](docs/SERIAL_PROTOCOL.md) · [Device API](docs/HARDWARE_V1.md). Реальный привод по умолчанию отключён до проверки схемы. Перед каждой доставкой вручную подготовьте загрузочную позицию и подтвердите HOME в Gateway.
 
+## Скачать для Windows x64
+
+[Установщик NSIS](https://github.com/1abama1/ordering-qr-system-gateway/releases/latest/download/dastor-gateway-setup.exe) · [EXE без установки](https://github.com/1abama1/ordering-qr-system-gateway/releases/latest/download/dastor-gateway.exe) · [SHA-256](https://github.com/1abama1/ordering-qr-system-gateway/releases/latest/download/SHA256SUMS.txt)
+
+После каждого push в `main` GitHub Actions публикует [релиз](https://github.com/1abama1/ordering-qr-system-gateway/releases) с тегом `gateway-build-<номер запуска>`, если прошли проверки Windows и сборка прошивки Uno. Тег указывает на проверенный коммит. Повторный запуск для опубликованного релиза сохраняет его файлы. Для pull request и остальных веток выполняются только проверки и сборка. Для работы Gateway нужны WebView2 и HTTPS backend.
+
 ## Запуск разработчика
 
 Нужны Windows 10/11 x64, Rust stable MSVC, Visual Studio C++ Build Tools + Windows SDK, Node >=22.12, WebView2.

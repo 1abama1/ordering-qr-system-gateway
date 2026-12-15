@@ -16,6 +16,11 @@ pub enum Error {
     Storage(#[from] rusqlite::Error),
     #[error("I/O: {0}")]
     Io(#[from] std::io::Error),
+    #[error("Serial {port}: {source}")]
+    SerialOpen {
+        port: String,
+        source: tokio_serial::Error,
+    },
     #[error("Backend HTTP {0}")]
     Http(u16),
     #[error("Backend unavailable")]

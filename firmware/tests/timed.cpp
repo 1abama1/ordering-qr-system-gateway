@@ -6,7 +6,9 @@
 // Host VariantSlots are wider than on AVR.
 template<size_t N> using HostDocument = StaticJsonDocument<N*4>;
 #define StaticJsonDocument HostDocument
+#ifndef DASTOR_REAL_HARDWARE
 #define DASTOR_REAL_HARDWARE 1
+#endif
 #include "../arduino/gateway/gateway.ino"
 
 void drain() { for(int i=0;i<48;++i) loop(); }
@@ -35,6 +37,7 @@ std::string run(int station,int id,std::string extra="") {
     ",\"station\":"+std::to_string(station)+",\"commandId\":\"abcdef12-2222-3333-4444-0000000000"
     +std::to_string(id)+"\""+extra);
 }
+#if DASTOR_REAL_HARDWARE
 int main() {
   setup(); pins[12]=LOW;
   hello();
@@ -85,3 +88,29 @@ int main() {
   expect(Serial.tx,"TIMED_DONE");assert(!pins[6]);
   std::cout<<"Timed sketch checks passed\n";
 }
+#else
+int main() {
+  setup();
+  const auto ack=command("HELLO",",\"nonce\":\"0123456789abcdef0123456789abcdef\"");
+  expect(ack,"HELLO_ACK");
+  expect(ack,"\"cap\":[\"BUTTONS\"]");
+  expect(ack,"E_STOP"); // open NC feedback remains observable
+  expect(command("PING"),"PONG");
+  expect(command("STATUS"),"\"safe\":false");
+  const char *names[]={"UP","DOWN","LEFT","RIGHT","YES","NO"};
+  for(int i=0;i<6;i++) {
+    Serial.tx.clear();
+    pins[BUTTON_PINS[i]]=LOW;drain();now+=50;drain();
+    expect(Serial.tx,std::string("\"b\":\"")+names[i]+"\",\"edge\":\"PRESS\"");
+    Serial.tx.clear();
+    pins[BUTTON_PINS[i]]=HIGH;drain();now+=50;drain();
+    expect(Serial.tx,std::string("\"b\":\"")+names[i]+"\",\"edge\":\"RELEASE\"");
+  }
+  pins[12]=LOW;drain();
+  expect(command("RESET_FAULT"),"UNSAFE_RESET");
+  expect(command("CONFIRM_HOME"),"UNSAFE_HOME");
+  expect(run(1,10),"NOT_READY");
+  assert(!home && !moving && !pins[6] && starts==0);
+  std::cout<<"USB-only sketch checks passed\n";
+}
+#endif

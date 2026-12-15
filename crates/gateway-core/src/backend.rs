@@ -21,11 +21,10 @@ pub trait CredentialStore: Send + Sync {
     fn load(&self, origin: &str) -> Result<Option<DeviceCredentials>>;
     fn save(&self, credentials: &DeviceCredentials) -> Result<()>;
 }
-pub struct OsCredentialStore;
+pub struct OsCredentialStore(pub &'static str);
 impl CredentialStore for OsCredentialStore {
     fn load(&self, origin: &str) -> Result<Option<DeviceCredentials>> {
-        let entry = keyring::Entry::new("com.dastor.hardware-gateway", "device")
-            .map_err(|_| Error::Credentials)?;
+        let entry = keyring::Entry::new(self.0, "device").map_err(|_| Error::Credentials)?;
         match entry.get_password() {
             Ok(text) => {
                 let blob: CredentialBlob =
@@ -55,7 +54,7 @@ impl CredentialStore for OsCredentialStore {
             origin: c.origin.clone(),
         };
         let text = serde_json::to_string(&blob).map_err(|_| Error::Credentials)?;
-        keyring::Entry::new("com.dastor.hardware-gateway", "device")
+        keyring::Entry::new(self.0, "device")
             .map_err(|_| Error::Credentials)?
             .set_password(&text)
             .map_err(|_| Error::Credentials)
@@ -236,6 +235,8 @@ impl BackendApiClient {
         let identified = s.usb_connected && s.handshake_complete;
         let firmware = s.firmware.as_deref().filter(|_| identified);
         let capabilities: &[String] = if identified { &s.capabilities } else { &[] };
+        let supports_motion = capabilities.iter().any(|cap| cap == "CONVEYOR");
+        let actions: &[&str] = if supports_motion { &["MOVE_TO"] } else { &[] };
         let mut status = serde_json::json!({
             "contract": "hardware.v1",
             "deviceId": s.device_id,
@@ -247,13 +248,13 @@ impl BackendApiClient {
             "arduinoDetected": identified,
             "firmwareVersion": firmware,
             "protocolVersion": identified.then_some(1),
-            "safe": identified && s.safe,
+            "safe": supports_motion && s.safe,
             "currentPosition": s.position.filter(|_| identified),
             "activeCommandId": s.active_command.filter(|_| identified),
             "buttonControllerOnline": capabilities.iter().any(|cap| cap == "BUTTONS"),
             "faultCode": s.fault,
             "capabilities": capabilities,
-            "supportedActions": ["MOVE_TO"],
+            "supportedActions": actions,
         });
         if capabilities.iter().any(|c| c == "TIMED_CONVEYOR") {
             status["homeConfirmed"] = (s.home_confirmed && s.safe).into();

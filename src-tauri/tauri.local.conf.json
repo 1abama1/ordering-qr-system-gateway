@@ -1,0 +1,15 @@
+{
+  "identifier": "com.dastor.hardware-gateway.local",
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "DASTOR Gateway · Local",
+        "width": 1280,
+        "height": 850,
+        "minWidth": 900,
+        "minHeight": 640
+      }
+    ]
+  }
+}

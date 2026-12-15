@@ -5,7 +5,8 @@
 | Направление | JSON |
 |---|---|
 | Host → controller | `{"v":1,"t":"HELLO","nonce":"32 lowercase hex characters"}` |
-| Controller → host | `{"v":1,"t":"HELLO_ACK","nonce":"same nonce","fw":"1.0.1","cap":["BUTTONS","CONVEYOR","TIMED_CONVEYOR"]}` |
+| Controller → host, USB-only | `{"v":1,"t":"HELLO_ACK","nonce":"same nonce","fw":"1.0.2","cap":["BUTTONS"]}` |
+| Controller → host, привод настроен | `{"v":1,"t":"HELLO_ACK","nonce":"same nonce","fw":"1.0.2","cap":["BUTTONS","CONVEYOR","TIMED_CONVEYOR"]}` |
 | Host → controller | `{"v":1,"t":"STATUS"}` |
 | Controller → host | `{"v":1,"t":"STATE","state":"READY","station":null,"safe":true,"commandId":null}` |
 | Controller → host | `{"v":1,"t":"BTN","seq":14,"b":"UP","edge":"PRESS"}` |
@@ -19,7 +20,7 @@
 | Host → controller | `{"v":1,"t":"STOP"}` / `{"v":1,"t":"RESET_FAULT"}` |
 | Liveness | `{"v":1,"t":"PING"}` → `{"v":1,"t":"PONG"}` |
 
-UUID в реальном JSON — lowercase canonical 36 символов; строка-пример выше описательная. Station 1..6; seq uint32 monotonic в serial-сессии. Кнопки UP/DOWN/LEFT/RIGHT/YES/NO, edges PRESS/RELEASE. Firmware 1.0.x, cap BUTTONS+CONVEYOR. Неизвестная прошивка/nonce закрывают соединение. Новый режим требует дополнительный TIMED_CONVEYOR. Без него действует прежний режим с подтверждённой станцией и ARRIVED. Не смешивайте прошивки в одной сессии.
+UUID в реальном JSON состоит из 36 символов в нижнем регистре. Station 1..6, seq uint32 монотонен внутри serial-сессии. Кнопки UP/DOWN/LEFT/RIGHT/YES/NO, события PRESS/RELEASE. Gateway принимает firmware 1.0.x с BUTTONS и совпадающим nonce. CONVEYOR разрешает обработку команд движения при соблюдении interlocks. TIMED_CONVEYOR требует CONVEYOR. Вариант BUTTONS-only отвечает на HELLO, STATUS и PING, передаёт реальные кнопки и сообщает `safe=false`.
 
 ## Режим по времени
 

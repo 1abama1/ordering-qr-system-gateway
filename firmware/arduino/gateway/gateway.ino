@@ -7,6 +7,7 @@
 constexpr size_t MAX_FRAME=256;
 char input[MAX_FRAME+1];
 char output[MAX_FRAME+1];
+char helloNonce[33]="";
 size_t inputSize=0, outputSize=0, outputOffset=0;
 bool discarding=false, handshaken=false, moving=false, movingNotice=false;
 uint32_t sequence=0, lastHost=0, moveStarted=0;
@@ -88,6 +89,18 @@ bool validNonce(const char *nonce) {
   for(uint8_t i=0;i<32;i++) if(!((nonce[i]>='0'&&nonce[i]<='9')||(nonce[i]>='a'&&nonce[i]<='f')))return false;
   return true;
 }
+void acknowledgeHello() {
+  StaticJsonDocument<224> doc;doc[F("v")]=1;doc[F("t")]=F("HELLO_ACK");doc[F("nonce")]=helloNonce;doc[F("fw")]=F("1.0.2");
+  JsonArray capabilities=doc.createNestedArray(F("cap"));
+  capabilities.add(F("BUTTONS"));
+  if(hardware.configured()) {
+    capabilities.add(F("CONVEYOR"));
+    capabilities.add(F("TIMED_CONVEYOR"));
+  }
+  queue(doc);
+  helloNonce[0]='\0';
+  handshaken=true;sequence=0;eventHead=0;eventCount=0;lastHost=millis();pendingFault=fault;
+}
 void processLine() {
   if(deserializeJson(request,input,inputSize)) {trip(F("INVALID_JSON"));return;}
   if(!request.is<JsonObject>() || !request[F("v")].is<int>() || request[F("v")].as<int>()!=1 || !request[F("t")].is<const char*>()) {trip(F("INVALID_FRAME"));return;}
@@ -96,10 +109,10 @@ void processLine() {
     if(request.size()!=3 || !validNonce(request[F("nonce")])) {trip(F("INVALID_HELLO"));return;}
     if(moving) trip(F("HOST_RECONNECTED"));
     home=false;target=0;doneNotice=false;
-    if(!outputFree())return;
-    StaticJsonDocument<224> doc;doc[F("v")]=1;doc[F("t")]=F("HELLO_ACK");doc[F("nonce")]=request[F("nonce")].as<const char*>();doc[F("fw")]=F("1.0.1");
-    JsonArray capabilities=doc.createNestedArray(F("cap"));capabilities.add(F("BUTTONS"));capabilities.add(F("CONVEYOR"));capabilities.add(F("TIMED_CONVEYOR"));queue(doc);
-    handshaken=true;statusPending=false;sequence=0;eventHead=0;eventCount=0;lastHost=millis();pendingFault=fault;return;
+    handshaken=false;statusPending=false;
+    memcpy(helloNonce,request[F("nonce")].as<const char*>(),sizeof(helloNonce));
+    if(outputFree()) acknowledgeHello();
+    return;
   }
   if(!handshaken)return;
   if(strcmp_P(type,PSTR("PING"))==0 && request.size()==2) {lastHost=millis();simple(F("PONG"));return;}
@@ -163,7 +176,8 @@ void loop() {
     else if(elapsed>=durationMs) {hardware.stop();moving=false;doneNotice=true;}
   }
   pumpOutput();
-  if(outputFree() && pendingFault) {
+  if(outputFree() && helloNonce[0]) acknowledgeHello();
+  else if(outputFree() && pendingFault) {
     StaticJsonDocument<128> doc;doc[F("v")]=1;doc[F("t")]=F("FAULT");doc[F("code")]=pendingFault;queue(doc);pendingFault=nullptr;
   } else if(outputFree() && movingNotice) {execution(F("MOVING"));movingNotice=false;}
   else if(outputFree() && doneNotice) {execution(F("TIMED_DONE"),true);doneNotice=false;}

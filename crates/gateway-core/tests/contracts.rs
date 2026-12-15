@@ -47,6 +47,25 @@ async fn hardware_heartbeat_reports_serial_observations_and_rejects_simulation()
         .await;
     let token = "test-only-token".into();
     assert!(api.heartbeat(&token, &status).await.is_ok());
+    status.state = ConveyorState::EStop;
+    status.position = None;
+    status.capabilities = vec!["BUTTONS".into()];
+    status.paused = true;
+    status.fault = Some("E_STOP".into());
+    Mock::given(method("POST"))
+        .and(path("/api/device/heartbeat"))
+        .and(body_json(serde_json::json!({
+            "contract":"hardware.v1","deviceId":id,"sessionId":status.session_id,"state":"E_STOP",
+            "paused":true,"simulation":false,"serialConnected":true,"arduinoDetected":true,
+            "firmwareVersion":"1.0.2","protocolVersion":1,"safe":false,"currentPosition":null,
+            "activeCommandId":null,"buttonControllerOnline":true,"faultCode":"E_STOP",
+            "capabilities":["BUTTONS"],"supportedActions":[]
+        })))
+        .respond_with(ResponseTemplate::new(204))
+        .expect(1)
+        .mount(&server)
+        .await;
+    assert!(api.heartbeat(&token, &status).await.is_ok());
     status.simulation = true;
     assert!(matches!(
         api.heartbeat(&token, &status).await,

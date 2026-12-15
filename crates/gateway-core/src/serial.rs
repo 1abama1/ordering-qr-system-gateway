@@ -60,7 +60,10 @@ impl UsbSerialTransport {
         }
         let stream = tokio_serial::new(port, baud)
             .open_native_async()
-            .map_err(|_| Error::Unavailable)?;
+            .map_err(|source| Error::SerialOpen {
+                port: port.into(),
+                source,
+            })?;
         #[cfg(unix)]
         let mut stream = stream;
         #[cfg(unix)]

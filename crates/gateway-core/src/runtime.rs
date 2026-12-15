@@ -252,10 +252,7 @@ impl HardwareActor {
         self.status.state = self.controller.state;
         self.status.home_confirmed = self.controller.home_confirmed;
         self.status.estimated_position = self.controller.estimated_position;
-        self.status.safe = self.controller.ready()
-            && self
-                .fresh_status
-                .is_some_and(|observed| observed.elapsed() < Duration::from_secs(6));
+        self.status.safe = self.controller.ready() && self.fresh_motion_status();
         self.status.position = self.controller.position;
         self.status.active_command = self.controller.active.as_ref().map(|a| a.id);
         self.status.fault = self.controller.fault.clone();
@@ -349,6 +346,8 @@ impl HardwareActor {
         }
         self.status.usb_connected = false;
         self.status.handshake_complete = false;
+        self.status.firmware = None;
+        self.status.capabilities.clear();
         self.fresh_status = None;
         self.status.statistics.reconnects += 1;
         self.reconnect_at = Instant::now() + backoff(self.retry);
@@ -365,7 +364,8 @@ impl HardwareActor {
             if *nonce != self.nonce
                 || !crate::protocol::supported_firmware(fw)
                 || !cap.iter().any(|c| c == "BUTTONS")
-                || !cap.iter().any(|c| c == "CONVEYOR")
+                || (cap.iter().any(|c| c == "TIMED_CONVEYOR")
+                    && !cap.iter().any(|c| c == "CONVEYOR"))
             {
                 self.log(
                     "error",
@@ -455,8 +455,9 @@ impl HardwareActor {
         }
         Ok(())
     }
-    fn fresh(&self) -> bool {
+    fn fresh_motion_status(&self) -> bool {
         self.status.handshake_complete
+            && self.status.capabilities.iter().any(|cap| cap == "CONVEYOR")
             && self
                 .fresh_status
                 .is_some_and(|t| t.elapsed() < Duration::from_secs(6))
@@ -474,7 +475,7 @@ impl HardwareActor {
         if self.status.simulation
             || self.status.paused
             || !self.status.backend_connected
-            || !self.fresh()
+            || !self.fresh_motion_status()
             || !self.controller.ready()
             || self.pending.is_some()
         {
@@ -501,7 +502,7 @@ impl HardwareActor {
             || self.status.paused
             || self.status.simulation
             || !self.status.backend_connected
-            || !self.fresh()
+            || !self.fresh_motion_status()
             || !self.controller.ready()
             || command.expires_at <= Utc::now()
         {
@@ -581,7 +582,7 @@ impl HardwareActor {
                 }
             }
             UiAction::ConfirmHome { confirmed } => {
-                if !confirmed || !self.fresh() || self.pending.is_some() {
+                if !confirmed || !self.fresh_motion_status() || self.pending.is_some() {
                     Err(Error::Safety(
                         "explicit local HOME confirmation and fresh STATUS required",
                     ))
@@ -602,7 +603,7 @@ impl HardwareActor {
                 if !confirmed
                     || !self.status.paused
                     || !self.controller.timed
-                    || !self.fresh()
+                    || !self.fresh_motion_status()
                     || !self.controller.ready()
                     || self.pending.is_some()
                     || !(1..=6).contains(&station)
@@ -623,7 +624,7 @@ impl HardwareActor {
             UiAction::ManualMove { station, confirmed } => {
                 if !confirmed
                     || !self.status.simulation
-                    || !self.fresh()
+                    || !self.fresh_motion_status()
                     || !self.controller.ready()
                     || !(1..=6).contains(&station)
                 {
@@ -647,6 +648,7 @@ impl HardwareActor {
             UiAction::ResetFault { confirmed } => {
                 if !confirmed
                     || !self.status.handshake_complete
+                    || !self.status.capabilities.iter().any(|cap| cap == "CONVEYOR")
                     || self.controller.active.is_some()
                     || !self.controller.safe
                     || (!self.controller.timed && self.controller.position.is_none())
@@ -778,11 +780,13 @@ impl HardwareActor {
             }
         }
         if self.serial.is_some() {
-            if (!self.status.handshake_complete && Instant::now() > self.handshake_deadline)
-                || (self.status.handshake_complete
-                    && self.last_rx.elapsed() > Duration::from_millis(3500))
+            if !self.status.handshake_complete && Instant::now() > self.handshake_deadline {
+                self.log("error", "Serial открыт, но HELLO_ACK не получен вовремя");
+                self.disconnect().await?;
+            } else if self.status.handshake_complete
+                && self.last_rx.elapsed() > Duration::from_millis(3500)
             {
-                self.log("error", "Serial handshake/liveness timeout");
+                self.log("error", "Arduino перестала отвечать после handshake");
                 self.disconnect().await?;
             } else if self.status.handshake_complete
                 && self.last_ping.elapsed() > Duration::from_secs(1)
@@ -895,7 +899,18 @@ impl HardwareActor {
                 Event::Read(Ok(n)) => {
                     for frame in self.codec.feed(&bytes[..n]) {
                         match frame {
-                            Ok(frame) => self.frame(frame).await?,
+                            Ok(frame) => {
+                                if let Err(e) = self.frame(frame).await {
+                                    match e {
+                                        Error::Io(_) | Error::Unavailable => {
+                                            self.log("warn", e.to_string());
+                                            self.disconnect().await?;
+                                            break;
+                                        }
+                                        _ => return Err(e),
+                                    }
+                                }
+                            }
                             Err(_) => {
                                 self.status.statistics.invalid += 1;
                                 self.log("warn", "Некорректный serial frame отброшен");
@@ -1014,6 +1029,7 @@ async fn network_worker(
             && !snapshot.paused
             && !snapshot.simulation
             && snapshot.backend_connected
+            && snapshot.capabilities.iter().any(|cap| cap == "CONVEYOR")
             && snapshot.active_command.is_none()
             && Instant::now() >= next;
         if !can_poll {

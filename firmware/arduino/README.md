@@ -48,7 +48,7 @@ $sketch = 'firmware/arduino/gateway'
 arduino-cli compile --fqbn arduino:avr:uno --upload --port $port $sketch
 ```
 
-Первая сборка с DASTOR_REAL_HARDWARE=0 удерживает ENA в LOW и сообщает NOT_CONFIGURED. Проверьте кнопки и D12. После проверки схемы, подтяжки ENA, аварийного отключения и направлений соберите и загрузите рабочий вариант одной командой. Оставьте силовую часть отключённой на время прошивки.
+Сборка с DASTOR_REAL_HARDWARE=0 удерживает ENA в LOW, объявляет только BUTTONS и сообщает `safe=false`. При замкнутом NC-контакте наблюдается NOT_CONFIGURED, при открытом контакте плата сообщает E_STOP. Обоим режимам необходим свежий Gateway, который принимает BUTTONS без CONVEYOR. Силовую часть оставьте отключённой на время прошивки. Перед включением привода пройдите проверку силовой части и получите разрешение оператора.
 
 ```powershell
 arduino-cli compile --fqbn arduino:avr:uno --build-property 'compiler.cpp.extra_flags=-DDASTOR_REAL_HARDWARE=1' --upload --port $port $sketch

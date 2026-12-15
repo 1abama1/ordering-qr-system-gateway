@@ -19,6 +19,8 @@ npm ci
 npm run desktop:dev
 ```
 
+Для локального backend на `http://127.0.0.1:8080` запустите `npm.cmd run desktop:dev -- --config src-tauri/tauri.local.conf.json`. Локальный профиль использует отдельные SQLite и ключ Credential Manager. Сборка USB-only объявляет только `BUTTONS` и совместима с этим Gateway.
+
 `npm run dev` запускает только frontend на 127.0.0.1:1420; в браузере показывается отсутствие desktop runtime, тестовые показания не подставляются. Для программной проверки без Arduino откройте Диагностику → Включить симулятор. Кнопки → виртуальная клавиатура; Конвейер → подтвердить HOME → тест станции. Production intake в simulation заблокирован.
 
 ## Проверки и сборка

@@ -105,8 +105,25 @@ pub fn run() {
         .setup(|app| {
             let directory = app.path().app_local_data_dir()?;
             std::fs::create_dir_all(&directory)?;
+            let local = cfg!(debug_assertions)
+                && app.config().identifier == "com.dastor.hardware-gateway.local";
+            let namespace = if local {
+                "com.dastor.hardware-gateway.local"
+            } else {
+                "com.dastor.hardware-gateway"
+            };
+            let database = directory.join("gateway.db");
+            if local && !database.exists() {
+                let settings = gateway_core::domain::Settings {
+                    backend_url: "http://127.0.0.1:8080".into(),
+                    allow_loopback_http: true,
+                    ..Default::default()
+                };
+                gateway_core::persistence::LocalEventStore::open(&database)?
+                    .save_settings(&settings)?;
+            }
             let (handle, task) = tauri::async_runtime::block_on(async {
-                GatewaySupervisor::start(directory.join("gateway.db"), Arc::new(OsCredentialStore))
+                GatewaySupervisor::start(database, Arc::new(OsCredentialStore(namespace)))
             })?;
             let mut status = handle.status.clone();
             app.manage(handle);

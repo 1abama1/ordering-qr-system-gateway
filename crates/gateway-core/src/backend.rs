@@ -82,6 +82,7 @@ pub struct DeviceConfig {
     pub contract: String,
     pub device_id: Uuid,
     pub station_mapping: [u8; 6],
+    pub table_numbers: Option<[u32; 6]>,
     pub browser_session_id: Option<Uuid>,
     pub browser_session_expires_at: Option<DateTime<Utc>>,
 }
@@ -151,6 +152,9 @@ impl BackendApiClient {
             .client
             .request(method, url)
             .header("X-Hardware-Contract", "hardware.v1");
+        if path == "api/device/config" {
+            request = request.header("X-Dastor-Table-Numbers", "1");
+        }
         if let Some(token) = token {
             request = request.bearer_auth(token.expose_secret());
         }
@@ -235,7 +239,10 @@ impl BackendApiClient {
         let identified = s.usb_connected && s.handshake_complete;
         let firmware = s.firmware.as_deref().filter(|_| identified);
         let capabilities: &[String] = if identified { &s.capabilities } else { &[] };
-        let supports_motion = capabilities.iter().any(|cap| cap == "CONVEYOR");
+        let supports_motion = identified
+            && s.pwm_range
+                .is_some_and(|[min, max]| (min..=max).contains(&s.conveyor.motor_pwm))
+            && s.conveyor.verified.iter().any(|v| *v);
         let actions: &[&str] = if supports_motion { &["MOVE_TO"] } else { &[] };
         let mut status = serde_json::json!({
             "contract": "hardware.v1",

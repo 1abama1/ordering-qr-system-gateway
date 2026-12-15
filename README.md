@@ -2,7 +2,7 @@
 
 Windows desktop hardware agent: Rust + Tauri 2 + React/TypeScript. Отдельные serial controller, protocol simulator, SQLite command ledger/outbox и HTTPS Device API adapter. UI и окно не владеют фоновым lifecycle: heartbeat/serial продолжают работать в трее.
 
-[Стенд без датчиков положения](firmware/arduino/README.md) · [Serial](docs/SERIAL_PROTOCOL.md) · [Device API](docs/HARDWARE_V1.md). Реальный привод по умолчанию отключён до проверки схемы. Перед каждой доставкой вручную подготовьте загрузочную позицию и подтвердите HOME в Gateway.
+[Стенд без датчиков положения](firmware/arduino/README.md) · [Калибровка и замеры задержки кнопок](docs/DASTOR_CALIBRATION.md) · [Serial](docs/SERIAL_PROTOCOL.md) · [Device API](docs/HARDWARE_V1.md). Реальный привод по умолчанию отключён до проверки схемы. Перед каждой доставкой вручную подготовьте загрузочную позицию и подтвердите HOME в Gateway.
 
 ## Скачать для Windows x64
 

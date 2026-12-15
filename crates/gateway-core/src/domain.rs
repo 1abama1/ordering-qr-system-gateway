@@ -204,8 +204,103 @@ pub struct LogEntry {
     pub message: String,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConveyorConfig {
+    pub motor_pwm: u8,
+    pub station_durations_ms: [u16; 6],
+    pub revision: u64,
+    pub verified: [bool; 6],
+}
+impl Default for ConveyorConfig {
+    fn default() -> Self {
+        Self {
+            motor_pwm: 160,
+            station_durations_ms: [2000, 2000, 5000, 5000, 8000, 8000],
+            revision: 0,
+            verified: [false; 6],
+        }
+    }
+}
+impl ConveyorConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.motor_pwm == 0
+            || self
+                .station_durations_ms
+                .iter()
+                .any(|ms| !(100..14000).contains(ms))
+        {
+            return Err(Error::Config("PWM 1–255, время 100–13999 мс"));
+        }
+        Ok(())
+    }
+    pub fn revised(
+        &self,
+        pwm: u8,
+        times: [u16; 6],
+        tests: &[Option<TestResult>; 6],
+    ) -> Result<Self> {
+        let verified = std::array::from_fn(|i| {
+            let unchanged = self.motor_pwm == pwm && self.station_durations_ms[i] == times[i];
+            tests[i]
+                .as_ref()
+                .filter(|t| {
+                    !t.pulse
+                        && t.revision == self.revision
+                        && t.motor_pwm == pwm
+                        && t.duration_ms == times[i]
+                })
+                .map_or(unchanged && self.verified[i], |t| t.approved)
+        });
+        let next = Self {
+            motor_pwm: pwm,
+            station_durations_ms: times,
+            verified,
+            revision: self
+                .revision
+                .checked_add(1)
+                .ok_or(Error::Config("revision overflow"))?,
+        };
+        next.validate()?;
+        Ok(next)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MotionSnapshot {
+    pub command_id: Uuid,
+    pub target_station: u8,
+    pub duration_ms: u16,
+    pub motor_pwm: u8,
+    pub revision: u64,
+    pub started_at: DateTime<Utc>,
+    pub test: bool,
+    pub simulation: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestResult {
+    pub command_id: Uuid,
+    pub duration_ms: u16,
+    pub motor_pwm: u8,
+    pub elapsed_ms: Option<u16>,
+    pub approved: bool,
+    pub outcome: String,
+    pub pulse: bool,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GatewayStatus {
+    pub conveyor: ConveyorConfig,
+    pub table_numbers: Option<[u32; 6]>,
+    pub pwm_range: Option<[u8; 2]>,
+    pub stationary: bool,
+    pub last_tests: [Option<TestResult>; 6],
+    pub pulse_pwm: Option<u8>,
+    pub last_motion: Option<MotionSnapshot>,
     pub state: ConveyorState,
     pub usb_connected: bool,
     pub handshake_complete: bool,
@@ -234,6 +329,13 @@ pub struct GatewayStatus {
 impl Default for GatewayStatus {
     fn default() -> Self {
         Self {
+            conveyor: ConveyorConfig::default(),
+            table_numbers: None,
+            pwm_range: None,
+            stationary: false,
+            last_tests: Default::default(),
+            pulse_pwm: None,
+            last_motion: None,
             state: ConveyorState::Disconnected,
             usb_connected: false,
             handshake_complete: false,

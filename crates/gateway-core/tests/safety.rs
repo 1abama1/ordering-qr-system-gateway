@@ -87,7 +87,7 @@ fn duplicate_hold_old_sequence_and_old_session_rejected() {
 fn ack_is_not_arrival() {
     let mut c = ready();
     let id = Uuid::new_v4();
-    c.start(id, 4, 0).expect("start");
+    c.start(id, 4, 0, 2000, 160).expect("start");
     assert_eq!(
         c.frame(&Frame::Ack {
             v: 1,
@@ -99,7 +99,7 @@ fn ack_is_not_arrival() {
     );
     assert_eq!(c.state, ConveyorState::Moving);
     assert!(!c.ready());
-    assert!(c.start(Uuid::new_v4(), 2, 10).is_err());
+    assert!(c.start(Uuid::new_v4(), 2, 10, 2000, 160).is_err());
     assert_eq!(
         c.frame(&Frame::Arrived {
             v: 1,
@@ -115,7 +115,7 @@ fn ack_is_not_arrival() {
 #[test]
 fn mismatched_arrival_cannot_complete() {
     let mut c = ready();
-    c.start(Uuid::new_v4(), 4, 0).expect("start");
+    c.start(Uuid::new_v4(), 4, 0, 2000, 160).expect("start");
     assert_eq!(
         c.frame(&Frame::Arrived {
             v: 1,
@@ -131,7 +131,7 @@ fn mismatched_arrival_cannot_complete() {
 #[test]
 fn usb_loss_latches_inspection_across_reconnect() {
     let mut c = ready();
-    c.start(Uuid::new_v4(), 4, 0).expect("start");
+    c.start(Uuid::new_v4(), 4, 0, 2000, 160).expect("start");
     assert!(c.disconnected().is_some());
     c.connected();
     c.frame(&Frame::State {
@@ -151,7 +151,7 @@ fn lost_ack_and_sensor_timeout_never_succeed() {
     for acked in [false, true] {
         let mut c = ready();
         let id = Uuid::new_v4();
-        c.start(id, 3, 0).expect("start");
+        c.start(id, 3, 0, 2000, 160).expect("start");
         if acked {
             c.frame(&Frame::Ack {
                 v: 1,
@@ -171,7 +171,7 @@ fn lost_ack_and_sensor_timeout_never_succeed() {
 fn status_cannot_finish_active_movement() {
     let mut c = ready();
     let id = Uuid::new_v4();
-    c.start(id, 4, 0).expect("start");
+    c.start(id, 4, 0, 2000, 160).expect("start");
     assert_eq!(
         c.frame(&Frame::State {
             v: 1,
@@ -346,15 +346,16 @@ fn each_timed_run_consumes_home_and_only_records_an_estimate() {
     let mut c = timed_ready();
     for station in 1..=6 {
         let command_id = Uuid::new_v4();
-        assert!(c.start(command_id, 7, 0).is_err());
-        c.start(command_id, station, 0).unwrap();
+        assert!(c.start(command_id, 7, 0, 2000, 160).is_err());
+        c.start(command_id, station, 0, 2000, 160).unwrap();
         assert!(!c.home_confirmed && c.confirm_home().is_err());
-        assert!(c.start(Uuid::new_v4(), 1, 0).is_err());
+        assert!(c.start(Uuid::new_v4(), 1, 0, 2000, 160).is_err());
         for (frame, kind) in [
             (Frame::Ack { v: 1, command_id }, "ACKNOWLEDGED"),
             (Frame::Moving { v: 1, command_id }, "MOVING"),
             (
                 Frame::TimedDone {
+                    elapsed_ms: 2000,
                     v: 1,
                     command_id,
                     station,
@@ -394,11 +395,13 @@ fn timed_completion_requires_matching_motion_and_never_accepts_arrived() {
             station: 3,
         },
         Frame::TimedDone {
+            elapsed_ms: 2000,
             v: 1,
             command_id,
             station: 4,
         },
         Frame::TimedDone {
+            elapsed_ms: 2000,
             v: 1,
             command_id: Uuid::new_v4(),
             station: 3,
@@ -413,16 +416,17 @@ fn timed_completion_requires_matching_motion_and_never_accepts_arrived() {
         },
     ] {
         let mut c = timed_ready();
-        c.start(command_id, 3, 0).unwrap();
+        c.start(command_id, 3, 0, 2000, 160).unwrap();
         c.frame(&Frame::Ack { v: 1, command_id });
         c.frame(&Frame::Moving { v: 1, command_id });
         assert_eq!(c.frame(&frame).unwrap().kind, "NEEDS_INSPECTION");
         assert!(!c.home_confirmed && !c.ready() && c.estimated_position.is_none());
     }
     let mut c = timed_ready();
-    c.start(command_id, 3, 0).unwrap();
+    c.start(command_id, 3, 0, 2000, 160).unwrap();
     assert_eq!(
         c.frame(&Frame::TimedDone {
+            elapsed_ms: 2000,
             v: 1,
             command_id,
             station: 3
@@ -431,4 +435,97 @@ fn timed_completion_requires_matching_motion_and_never_accepts_arrived() {
         .kind,
         "NEEDS_INSPECTION"
     );
+}
+
+#[test]
+fn configuration_and_firmware_are_fail_closed() {
+    use gateway_core::protocol::{motion_range, parse};
+    let caps = [
+        "BUTTONS",
+        "CONVEYOR",
+        "TIMED_CONVEYOR",
+        "CONFIGURABLE_TIMING",
+    ]
+    .map(String::from);
+    let range = Some([120, 180]);
+    assert_eq!(motion_range("1.0.3", &caps, range), range);
+    assert!(motion_range("1.0.2", &caps, range).is_none());
+    assert!(motion_range("1.0.3", &caps[..3], range).is_none());
+    for invalid in [None, Some([0, 180]), Some([181, 180])] {
+        assert!(motion_range("1.0.3", &caps, invalid).is_none());
+    }
+    let old = ConveyorConfig {
+        verified: [true; 6],
+        ..ConveyorConfig::default()
+    };
+    let tests = Default::default();
+    for ms in [0, 99, 14000, u16::MAX] {
+        assert!(old.revised(160, [ms; 6], &tests).is_err());
+    }
+    assert!(old.revised(0, [100; 6], &tests).is_err());
+    assert_eq!(
+        old.revised(159, old.station_durations_ms, &tests)
+            .unwrap()
+            .verified,
+        [false; 6]
+    );
+    assert_eq!(
+        old.revised(160, [2000, 2000, 4350, 5000, 8000, 8000], &tests)
+            .unwrap()
+            .verified,
+        [true, true, false, true, true, true]
+    );
+    for kind in ["MOVE_TO", "TEST_TO"] {
+        let frame = serde_json::json!({"v":1,"t":kind,"commandId":Uuid::new_v4(),"station":3,"durationMs":4350,"pwm":149});
+        let bytes = parse(frame.to_string().as_bytes())
+            .unwrap()
+            .encode()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            frame
+        );
+        for (field, value) in [
+            ("station", 7.),
+            ("station", 0.),
+            ("pwm", -1.),
+            ("pwm", 256.),
+            ("pwm", 0.),
+            ("durationMs", 99.),
+            ("durationMs", 14000.),
+            ("durationMs", 4350.5),
+        ] {
+            let mut bad = frame.clone();
+            bad[field] = if value == 4350.5 {
+                serde_json::json!(value)
+            } else {
+                serde_json::json!(value as i32)
+            };
+            assert!(parse(bad.to_string().as_bytes()).is_err());
+        }
+    }
+}
+
+#[test]
+fn pulse_approval_cannot_certify_a_station_and_old_evidence_cannot_be_reused() {
+    let initial = ConveyorConfig::default();
+    let mut tests: [Option<TestResult>; 6] = Default::default();
+    let times = [100; 6];
+    tests[0] = Some(TestResult {
+        command_id: Uuid::new_v4(),
+        duration_ms: 100,
+        motor_pwm: 160,
+        elapsed_ms: Some(100),
+        approved: true,
+        outcome: "TIMED_DONE".into(),
+        pulse: true,
+        revision: 0,
+    });
+    let first = initial.revised(160, times, &tests).unwrap();
+    assert!(!first.verified[0]);
+    tests[0].as_mut().unwrap().pulse = false;
+    let second = first.revised(160, times, &tests).unwrap();
+    assert!(!second.verified[0]);
+    let real = initial.revised(160, times, &tests).unwrap();
+    assert!(real.verified[0]);
 }

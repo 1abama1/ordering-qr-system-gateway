@@ -53,7 +53,7 @@ const labels: Record<string, string> = {
   READY: "Готов к работе",
   AWAITING_HOME: "Ожидание установки заказа",
   CALIBRATING: "Тестовое движение",
-  TIMED_DONE: "Двигатель остановлен по таймеру",
+  TIMED_DONE: "Таймер завершён, положение не измерено",
   MOVING: "В движении",
   ARRIVED: "Прибытие подтверждено",
   FAULT: "Ошибка оборудования",
@@ -509,19 +509,121 @@ function Devices({ s, act }: { s: Status; act: Act }) {
     </div>
   );
 }
+function secondsToMs(value: string) {
+  const parts = /^(\d{1,2})(?:[.,](\d{1,3}))?$/.exec(value.trim());
+  if (!parts) return NaN;
+  const ms = Number(parts[1]) * 1000 + Number((parts[2] ?? "").padEnd(3, "0"));
+  return ms >= 100 && ms < 14000 ? ms : NaN;
+}
+const seconds = (ms: number) => String(ms / 1000);
+type Confirmation = {
+  title: string;
+  text: string;
+  action: Record<string, unknown>;
+};
 export function Conveyor({ s, act }: { s: Status; act: Act }) {
-  const timed = s.capabilities.includes("TIMED_CONVEYOR");
-  const [times, setTimes] = useState([2000, 2000, 5000, 5000, 8000, 8000]);
-  const [confirm, setConfirm] = useState<
-    number | "inspect" | "home" | "reset" | null
-  >(null);
+  const saved = s.conveyor;
+  const [times, setTimes] = useState(() =>
+    saved.stationDurationsMs.map(seconds),
+  );
+  const [speed, setSpeed] = useState(String(saved.motorPwm));
+  const [confirm, setConfirm] = useState<Confirmation | null>(null);
+  const [pulseStation, setPulseStation] = useState(1);
+  const ms = times.map(secondsToMs);
+  const pwm = Number(speed);
+  const range = s.pwmRange;
+  const validPwm =
+    !!range && /^\d{1,3}$/.test(speed) && pwm >= range[0] && pwm <= range[1];
+  const compatible = s.handshakeComplete && !!range;
+  const editable = compatible && s.paused && s.stationary && !s.activeCommand;
+  const ready =
+    editable &&
+    validPwm &&
+    s.homeConfirmed &&
+    s.safe &&
+    (s.simulation || !s.enrolled || s.backendConnected);
+  const pulseOk = s.simulation || s.pulsePwm === pwm;
+  const matched = ms.map((value, i) => {
+    const test = s.lastTests[i];
+    return test &&
+      !test.pulse &&
+      test.revision === saved.revision &&
+      test.durationMs === value &&
+      test.motorPwm === pwm
+      ? test.approved
+      : saved.motorPwm === pwm &&
+          saved.stationDurationsMs[i] === value &&
+          saved.verified[i];
+  });
+  const dirty =
+    pwm !== saved.motorPwm ||
+    ms.some(
+      (value, i) =>
+        value !== saved.stationDurationsMs[i] ||
+        matched[i] !== saved.verified[i],
+    );
+  function change(i: number, value: string) {
+    setTimes(times.map((v, j) => (i === j ? value : v)));
+  }
+  function test(station: number, duration: number, pulse = false) {
+    setConfirm({
+      title: s.simulation ? "Симуляция теста" : "Включение реального двигателя",
+      text: `Станция ${station} · ${duration} мс · PWM ${pwm}. Подтверждаю готовность механизма, исправность независимого E-stop, исходную позицию и свободную зону движения.`,
+      action: {
+        type: "calibrate",
+        pulse,
+        station,
+        duration_ms: duration,
+        pwm,
+        confirmed: true,
+      },
+    });
+  }
+  const motion = s.lastMotion;
   return (
     <>
       <Panel
-        title="Конвейер · шесть физических позиций"
+        title="Калибровка конвейера"
         tag={<Badge ok={s.safe}>{labels[s.state]}</Badge>}
       >
-        <Stations status={s} />
+        <div className="drive-facts">
+          <span>
+            {s.simulation
+              ? "Симулятор"
+              : s.handshakeComplete
+                ? "Arduino · USB"
+                : s.usbConnected
+                  ? "Ожидание Arduino"
+                  : "USB отключён"}{" "}
+            · {s.firmware ?? "нет версии"}
+          </span>
+          <span>Привод · {compatible ? "настроен" : "заблокирован"}</span>
+          <span>
+            E-stop ·{" "}
+            {s.state === "E_STOP"
+              ? "сработал"
+              : s.stationary
+                ? "отпущен"
+                : "нет подтверждения"}
+          </span>
+          <span>
+            HOME · {s.homeConfirmed ? "подтверждён" : "не подтверждён"}
+          </span>
+          <span>{s.safe ? "Готов к движению" : "Пуск заблокирован"}</span>
+        </div>
+        {!compatible && (
+          <p className="warning">
+            {s.handshakeComplete
+              ? "Доступны только кнопки. Для движения нужна прошивка 1.0.3 с CONFIGURABLE_TIMING и проверенным диапазоном PWM."
+              : "Подключите контроллер и дождитесь подтверждения версии и диапазона PWM."}
+          </p>
+        )}
+        {s.fault && (
+          <div className="warning">
+            <TriangleAlert size={18} />
+            {s.fault} · проверьте механизм
+          </div>
+        )}
         <div className="actions">
           <button
             className="danger"
@@ -530,162 +632,316 @@ export function Conveyor({ s, act }: { s: Status; act: Act }) {
           >
             <Square size={15} /> STOP
           </button>
-          {timed && (
-            <button
-              className="primary"
-              disabled={
-                !s.handshakeComplete ||
-                s.homeConfirmed ||
-                !!s.activeCommand ||
-                !["AWAITING_HOME", "TIMED_DONE", "NEEDS_INSPECTION"].includes(
-                  s.state,
-                )
-              }
-              onClick={() => setConfirm("home")}
-            >
-              Подтвердить HOME
-            </button>
-          )}
           <button
+            className="primary"
             disabled={
-              !s.handshakeComplete ||
-              !!s.activeCommand ||
-              (timed && !s.homeConfirmed)
+              !compatible ||
+              !s.stationary ||
+              s.homeConfirmed ||
+              !!s.activeCommand
             }
-            onClick={() => setConfirm("inspect")}
+            onClick={() =>
+              setConfirm({
+                title: "Подтверждение HOME",
+                text: "Груз установлен на стартовой отметке, механизм неподвижен, зона свободна. Подтверждение HOME не включает привод.",
+                action: { type: "confirm_home", confirmed: true },
+              })
+            }
           >
-            <ShieldCheck size={15} /> Подтвердить осмотр
+            Подтвердить HOME
           </button>
           <button
-            disabled={
-              !s.handshakeComplete ||
-              (!timed && s.position === null) ||
-              !!s.activeCommand ||
-              s.state === "E_STOP"
+            disabled={!compatible || !!s.activeCommand || s.state === "E_STOP"}
+            onClick={() =>
+              setConfirm({
+                title: "Сброс аппаратной ошибки",
+                text: "Механизм неподвижен, аппаратный E-stop освобождён. После сброса потребуются HOME и осмотр.",
+                action: { type: "reset_fault", confirmed: true },
+              })
             }
-            onClick={() => setConfirm("reset")}
           >
             <RefreshCw size={15} /> Сбросить fault
           </button>
-          <span className="subtle">
-            Software STOP не заменяет аппаратный E-stop.
-          </span>
+          <button
+            disabled={!compatible || !!s.activeCommand || !s.homeConfirmed}
+            onClick={() =>
+              setConfirm({
+                title: "Подтверждение осмотра",
+                text: "Механизм осмотрен, людей в зоне движения нет. Контроллер подтвердил остановку.",
+                action: { type: "inspect", confirmed: true },
+              })
+            }
+          >
+            <ShieldCheck size={15} /> Подтвердить осмотр
+          </button>
         </div>
-        {s.fault && (
-          <div className="warning">
-            <TriangleAlert size={18} />
-            <span>{s.fault} · требуется проверка оборудования</span>
-          </div>
-        )}
+        <p className="panel-copy">
+          Программный STOP не заменяет аппаратный E-stop. После каждого запуска
+          верните груз на старт при изолированном приводе и снова подтвердите
+          HOME.
+        </p>
       </Panel>
-      <div className="grid-two">
-        <Panel
-          title={
-            s.simulation
-              ? "Калибровка · симулятор"
-              : "Калибровка · реальный привод"
-          }
-        >
-          <p className="panel-copy">
-            Приостановите приём, установите груз на старт и подтвердите HOME
-            перед каждым тестом. Время в мс действует только на пробный пуск.
-            Для доставки перенесите значения в HardwareConfig.h и прошейте Uno.
-          </p>
-          {timed && (
-            <div className="actions">
-              {times.map((ms, i) => (
-                <label key={i}>
-                  Станция {i + 1} · мс
-                  <input
-                    type="number"
-                    min={100}
-                    max={13999}
-                    value={ms || ""}
-                    onChange={(e) =>
-                      setTimes(
-                        times.map((value, j) =>
-                          i === j ? Number(e.target.value) : value,
-                        ),
-                      )
-                    }
-                  />
-                  <button
-                    disabled={
-                      !s.paused ||
-                      !s.safe ||
-                      !s.homeConfirmed ||
-                      !!s.activeCommand ||
-                      !Number.isInteger(ms) ||
-                      ms < 100 ||
-                      ms >= 14000
-                    }
-                    onClick={() => setConfirm(i + 1)}
-                  >
-                    Тест {i + 1}
-                  </button>
-                </label>
-              ))}
-            </div>
+      <Panel
+        title="Параметры движения"
+        tag={
+          <Badge ok={!dirty}>
+            {dirty
+              ? "Есть несохранённые изменения"
+              : "Ревизия " + saved.revision}
+          </Badge>
+        }
+      >
+        <div className="actions">
+          <label className="cal-number">
+            PWM{" "}
+            <input
+              aria-label="PWM"
+              inputMode="numeric"
+              disabled={!editable}
+              value={speed}
+              onChange={(e) => setSpeed(e.target.value)}
+            />
+          </label>
+          <span>
+            Сохранено {saved.motorPwm} ·{" "}
+            {range ? `допустимо ${range[0]}–${range[1]}` : "границы не заданы"}
+          </span>
+          {s.simulation && (
+            <strong>Изменения действуют только в симуляторе</strong>
           )}
-        </Panel>
-        <Panel title="Текущее выполнение">
-          <dl>
-            <dt>Состояние</dt>
-            <dd>{labels[s.state]}</dd>
-            <dt>Позиция</dt>
-            <dd>
-              {s.homeConfirmed
-                ? "HOME подтверждён"
-                : s.estimatedPosition
-                  ? "Расчётная станция " + s.estimatedPosition
-                  : (s.position ?? "Неизвестна")}
-            </dd>
-            <dt>Команда</dt>
-            <dd className="mono">{short(s.activeCommand)}</dd>
-            <dt>Безопасность</dt>
-            <dd>{s.safe ? "Проверена" : "Не подтверждена"}</dd>
-          </dl>
-        </Panel>
-      </div>
+        </div>
+        {pwm !== saved.motorPwm && (
+          <p className="warning">
+            После смены PWM нужно проверить каждую станцию заново.
+          </p>
+        )}
+        <div className="actions">
+          <label>
+            Пробный импульс{" "}
+            <select
+              aria-label="Станция для импульса"
+              disabled={!editable}
+              value={pulseStation}
+              onChange={(e) => setPulseStation(Number(e.target.value))}
+            >
+              {times.map((_, i) => (
+                <option key={i} value={i + 1}>
+                  Станция {i + 1}
+                </option>
+              ))}
+            </select>
+          </label>
+          {[100, 250, 500, 1000].map((value) => (
+            <button
+              key={value}
+              disabled={!ready}
+              onClick={() => test(pulseStation, value, true)}
+            >
+              {value} мс
+            </button>
+          ))}
+        </div>
+        <p className="panel-copy">
+          {!s.paused
+            ? "Приостановите приём команд."
+            : !s.stationary
+              ? "Дождитесь неподвижного STATUS после сброса ошибки."
+              : !validPwm
+                ? "Укажите целое PWM в допустимом диапазоне."
+                : !s.simulation && s.enrolled && !s.backendConnected
+                  ? "Восстановите связь с Backend."
+                  : !pulseOk
+                    ? "Перед длинным тестом проверьте короткий импульс на этом PWM и подтвердите результат в строке станции."
+                    : "Введите время от HOME в секундах с точностью до 0,001 с. Допустимо от 0,100 до 13,999 с."}
+        </p>
+        <div className="cal-rows">
+          {times.map((value, i) => {
+            const station = i + 1;
+            const table =
+              s.backendConnected && !s.simulation
+                ? s.tableNumbers?.[s.settings.stationMapping.indexOf(station)]
+                : undefined;
+            const last = s.lastTests[i];
+            const valid = Number.isFinite(ms[i]);
+            return (
+              <section
+                key={station}
+                className="cal-row"
+                aria-label={"Станция " + station}
+              >
+                <div>
+                  <strong>Станция {station}</strong>
+                  <small>
+                    {table ? `Столик ${table}` : "Столик не указан"}
+                  </small>
+                </div>
+                <div>
+                  <label className="cal-number">
+                    <input
+                      aria-label={`Время станции ${station}, с`}
+                      inputMode="decimal"
+                      aria-invalid={!valid}
+                      disabled={!editable}
+                      value={value}
+                      onChange={(e) => change(i, e.target.value)}
+                    />{" "}
+                    с
+                  </label>
+                  <small>{valid ? `${ms[i]} мс` : "Ошибка ввода"}</small>
+                </div>
+                <div className="cal-steps">
+                  {[-500, -100, 100, 500].map((step) => (
+                    <button
+                      key={step}
+                      aria-label={`Станция ${station}, ${step > 0 ? "+" : ""}${step} мс`}
+                      disabled={
+                        !editable ||
+                        !valid ||
+                        ms[i] + step < 100 ||
+                        ms[i] + step >= 14000
+                      }
+                      onClick={() => change(i, seconds(ms[i] + step))}
+                    >
+                      {step > 0 ? "+" : "−"}
+                      {Math.abs(step)}
+                    </button>
+                  ))}
+                </div>
+                <div>
+                  <strong>{matched[i] ? "Проверено" : "Не проверено"}</strong>
+                  <small>
+                    Сохранено {saved.stationDurationsMs[i]} мс ·{" "}
+                    {saved.verified[i] ? "проверено" : "без проверки"}
+                  </small>
+                </div>
+                <button
+                  disabled={!ready || !valid || (!pulseOk && ms[i] > 1000)}
+                  onClick={() => test(station, ms[i])}
+                >
+                  Тест {station}
+                </button>
+                <div className="cal-last">
+                  {last ? (
+                    <>
+                      <span>
+                        {last.outcome} · задано {last.durationMs} мс · PWM{" "}
+                        {last.motorPwm} · таймер {last.elapsedMs ?? "—"} мс
+                      </span>
+                      {last.approved ? (
+                        <strong>Осмотрено</strong>
+                      ) : (
+                        last.elapsedMs !== null && (
+                          <button
+                            disabled={
+                              !editable ||
+                              s.state !== "TIMED_DONE" ||
+                              s.lastMotion?.commandId !== last.commandId
+                            }
+                            onClick={() =>
+                              setConfirm({
+                                title: "Визуальная проверка",
+                                text: last.pulse
+                                  ? `Импульс ${last.durationMs} мс, PWM ${last.motorPwm}. Визуально подтвердите штатное движение, правильное направление и остановку. Импульс не подтверждает калибровку станции.`
+                                  : `Станция ${station}, ${last.durationMs} мс, PWM ${last.motorPwm}. Подтверждаю, что после остановки груз находится у выбранного столика. Для применения к доставке сохраните настройки.`,
+                                action: {
+                                  type: "approve_test",
+                                  command_id: last.commandId,
+                                  confirmed: true,
+                                },
+                              })
+                            }
+                          >
+                            Подтвердить результат
+                          </button>
+                        )
+                      )}
+                    </>
+                  ) : (
+                    "Тестов в этом сеансе нет"
+                  )}
+                </div>
+              </section>
+            );
+          })}
+        </div>
+        <div className="actions">
+          <button
+            className="primary"
+            disabled={
+              !editable || !dirty || !validPwm || !ms.every(Number.isFinite)
+            }
+            onClick={() =>
+              act({
+                type: "save_conveyor",
+                revision: saved.revision,
+                motor_pwm: pwm,
+                station_durations_ms: ms,
+              })
+            }
+          >
+            Сохранить настройки
+          </button>
+          <button
+            disabled={!editable}
+            onClick={() => {
+              setTimes(saved.stationDurationsMs.map(seconds));
+              setSpeed(String(saved.motorPwm));
+            }}
+          >
+            Отменить изменения
+          </button>
+          <button
+            disabled={!editable}
+            onClick={() => {
+              setTimes(["2", "2", "5", "5", "8", "8"]);
+              setSpeed("160");
+            }}
+          >
+            Восстановить исходные значения
+          </button>
+        </div>
+        <p className="panel-copy">
+          Доставка использует только сохранённое и проверенное время выбранной
+          станции. Сохранение не включает привод.
+        </p>
+      </Panel>
       <Panel title="Журнал выполнения">
+        <p className="panel-copy break">
+          Активная команда · {s.activeCommand ?? "нет"}
+          {s.estimatedPosition
+            ? ` · расчётная станция ${s.estimatedPosition}`
+            : ""}
+        </p>
+        {motion && (
+          <p className="panel-copy break">
+            {motion.simulation ? "Симулятор · " : ""}
+            {motion.test ? "TEST_TO" : "MOVE_TO"} · {time(motion.startedAt)} ·{" "}
+            {motion.commandId} · станция {motion.targetStation} · задано{" "}
+            {motion.durationMs} мс · PWM {motion.motorPwm} · ревизия{" "}
+            {motion.revision}
+          </p>
+        )}
+        {s.logs
+          .filter((l) =>
+            /TIMED_DONE|STOP|FAULT|Сформирована|Serial записан|ACKNOWLEDGED|MOVING/.test(
+              l.message,
+            ),
+          )
+          .slice(0, 10)
+          .map((l, i) => (
+            <div key={i} className="cal-log">
+              {time(l.at)} · {l.message}
+            </div>
+          ))}
         <History status={s} />
       </Panel>
-      {confirm !== null && (
+      {confirm && !s.activeCommand && (
         <Confirm
-          title={
-            confirm === "home"
-              ? "Подтверждение загрузочной позиции"
-              : confirm === "inspect"
-                ? "Подтверждение осмотра"
-                : confirm === "reset"
-                  ? "Сброс аппаратной ошибки"
-                  : "Тестовое движение"
-          }
+          title={confirm.title}
           onClose={() => setConfirm(null)}
-          onConfirm={() =>
-            act(
-              confirm === "home"
-                ? { type: "confirm_home", confirmed: true }
-                : confirm === "inspect"
-                  ? { type: "inspect", confirmed: true }
-                  : confirm === "reset"
-                    ? { type: "reset_fault", confirmed: true }
-                    : {
-                        type: "calibrate",
-                        station: confirm,
-                        duration_ms: times[confirm - 1],
-                        confirmed: true,
-                      },
-            )
-          }
+          onConfirm={() => act(confirm.action)}
         >
-          {confirm === "home"
-            ? "Груз вручную установлен на стартовой отметке, механизм неподвижен, зона свободна. Подтверждение HOME не запускает двигатель."
-            : confirm === "inspect"
-              ? "Подтверждаю осмотр механизма, отсутствие людей в зоне движения и безопасный неподвижный STATUS от контроллера."
-              : confirm === "reset"
-                ? "Подтверждаю, что механизм неподвижен, аппаратный E-stop освобождён. RESET_FAULT не включает мотор. После сброса подтвердите осмотр отдельно."
-                : `${s.simulation ? "Симуляция" : "Будет включён реальный двигатель"}. Станция ${confirm}, ${times[confirm - 1]} мс. Зона движения свободна?`}
+          {confirm.text}
         </Confirm>
       )}
     </>
@@ -1186,6 +1442,14 @@ export default function App() {
         </div>
       </aside>
       <main>
+        {s?.activeCommand && (
+          <button
+            className="danger active-stop"
+            onClick={() => act({ type: "stop" })}
+          >
+            <Square size={17} /> STOP · {labels[s.state]}
+          </button>
+        )}
         <header className="topbar">
           <div>
             <span>Workspace</span>

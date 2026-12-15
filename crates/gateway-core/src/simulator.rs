@@ -81,13 +81,9 @@ async fn run(mut device: DuplexStream, mut rx: mpsc::Receiver<SimControl>) -> Re
             n = device.read(&mut buffer) => {
                 let n = n?; if n == 0 { break; }
                 for frame in codec.feed(&buffer[..n]).into_iter().flatten() {
-                    let test_ms = match frame {
-                        Frame::TestTo { duration_ms, .. } => Some(duration_ms),
-                        _ => None,
-                    };
                     match frame {
                         Frame::Hello{nonce,..} => { hello=true; seq=0; last_host=Instant::now();station=None;
-                            state=if active.take().is_some() {ConveyorState::Fault} else {ConveyorState::AwaitingHome}; send(&mut device, Frame::HelloAck{v:1,nonce,fw:"1.0.0".into(),cap:vec!["BUTTONS".into(),"CONVEYOR".into(),"TIMED_CONVEYOR".into()]}).await?; }
+                            state=if active.take().is_some() {ConveyorState::Fault} else {ConveyorState::AwaitingHome}; send(&mut device, Frame::HelloAck{v:1,nonce,fw:"1.0.3".into(),pwm_range:Some([1,255]),cap:vec!["BUTTONS".into(),"CONVEYOR".into(),"TIMED_CONVEYOR".into(),"CONFIGURABLE_TIMING".into()]}).await?; }
                         Frame::Status{..} if hello => { send(&mut device,Frame::State{v:1,state,station,safe:active.is_none() && state!=ConveyorState::EStop,command_id:active.map(|a|a.0)}).await?; }
                         Frame::Ping{..} if hello => { last_host=Instant::now();send(&mut device,Frame::Pong{v:1}).await?; }
                         Frame::ConfirmHome{..} if hello => {
@@ -96,7 +92,7 @@ async fn run(mut device: DuplexStream, mut rx: mpsc::Receiver<SimControl>) -> Re
                                 send(&mut device,Frame::State{v:1,state,station,safe:true,command_id:None}).await?;
                             }
                         }
-                        Frame::TestTo{command_id,station:target,..} | Frame::MoveTo{command_id,station:target,..} if hello => {
+                        Frame::TestTo{command_id,station:target,duration_ms:ms,..} | Frame::MoveTo{command_id,station:target,duration_ms:ms,..} if hello => {
                             if last_id == Some(command_id) || active.is_some() || state!=ConveyorState::Ready {
                                 active=None;station=None;state=ConveyorState::Fault;
                                 send(&mut device,Frame::Fault{v:1,code:"NOT_READY".into()}).await?; continue;
@@ -108,7 +104,7 @@ async fn run(mut device: DuplexStream, mut rx: mpsc::Receiver<SimControl>) -> Re
                             }
                             lost_ack=false;
                             started=Instant::now();last_host=started;
-                            let ms=test_ms.unwrap_or([2000,2000,5000,5000,8000,8000][usize::from(target-1)]);
+
                             active=Some((command_id,target,started+Duration::from_millis(if delayed {17000} else {u64::from(ms)})));
                             delayed=false;
                         }
@@ -164,7 +160,7 @@ async fn run(mut device: DuplexStream, mut rx: mpsc::Receiver<SimControl>) -> Re
                     }
                     if Instant::now()>=due && !timer_failure {
                         active=None;state=ConveyorState::TimedDone;station=Some(target);
-                        send(&mut device,Frame::TimedDone{v:1,command_id:id,station:target}).await?;
+                        send(&mut device,Frame::TimedDone{v:1,command_id:id,station:target,elapsed_ms:started.elapsed().as_millis() as u16}).await?;
                     }
                 }
             }

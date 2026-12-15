@@ -11,13 +11,13 @@ public:
     pinMode(ESTOP_FEEDBACK_PIN, INPUT_PULLUP);
     stop();
   }
-  bool configured() const { return DASTOR_REAL_HARDWARE == 1; }
+  bool configured() const { return DASTOR_REAL_HARDWARE == 1 && DASTOR_PWM_MIN > 0; }
   bool emergency() const { return digitalRead(ESTOP_FEEDBACK_PIN) == HIGH; }
-  bool move() {
-    if (!configured() || emergency() || !MOTOR_PWM) return false;
+  bool move(uint8_t pwm) {
+    if (!configured() || emergency() || !pwm || pwm < DASTOR_PWM_MIN || pwm > DASTOR_PWM_MAX) return false;
     digitalWrite(IN2_PIN, LOW);
     digitalWrite(IN1_PIN, HIGH);
-    analogWrite(ENA_PIN, MOTOR_PWM);
+    analogWrite(ENA_PIN, pwm);
     return true;
   }
   void stop() {

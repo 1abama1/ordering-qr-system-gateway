@@ -11,7 +11,9 @@ char helloNonce[33]="";
 size_t inputSize=0, outputSize=0, outputOffset=0;
 bool discarding=false, handshaken=false, moving=false, movingNotice=false;
 uint32_t sequence=0, lastHost=0, moveStarted=0;
-uint16_t durationMs=0;
+uint16_t durationMs=0, elapsedMs=0;
+uint8_t activePwm=0;
+bool activeTest=false;
 bool home=false, doneNotice=false, statusPending=false;
 uint8_t target=0;
 char commandId[37]="";
@@ -27,7 +29,7 @@ const __FlashStringHelper *fault=nullptr;
 const __FlashStringHelper *pendingFault=nullptr;
 bool emergencyLatched=false;
 SafeHardwareAdapter hardware;
-StaticJsonDocument<256> request;
+StaticJsonDocument<128> request; // zero-copy flat frames only
 struct Button { bool raw; bool stable; uint32_t changed; } buttons[6];
 const __FlashStringHelper *buttonName(uint8_t i) {
   switch(i) {case 0:return F("UP");case 1:return F("DOWN");case 2:return F("LEFT");case 3:return F("RIGHT");case 4:return F("YES");default:return F("NO");}
@@ -57,7 +59,10 @@ void simple(const __FlashStringHelper *type) {
 }
 void execution(const __FlashStringHelper *type,bool withStation=false) {
   StaticJsonDocument<192> doc;doc[F("v")]=1;doc[F("t")]=type;doc[F("commandId")]=commandId;
-  if(withStation) doc[F("station")]=target;
+  if(withStation) {
+    doc[F("station")]=target;
+    doc[F("elapsedMs")]=elapsedMs;
+  }
   queue(doc);
 }
 void trip(const __FlashStringHelper *code) {
@@ -90,19 +95,57 @@ bool validNonce(const char *nonce) {
   return true;
 }
 void acknowledgeHello() {
-  StaticJsonDocument<224> doc;doc[F("v")]=1;doc[F("t")]=F("HELLO_ACK");doc[F("nonce")]=helloNonce;doc[F("fw")]=F("1.0.2");
+  // On Uno the full response can use 223 bytes including copied flash strings.
+  StaticJsonDocument<256> doc;doc[F("v")]=1;doc[F("t")]=F("HELLO_ACK");doc[F("nonce")]=helloNonce;doc[F("fw")]=F("1.0.3");
   JsonArray capabilities=doc.createNestedArray(F("cap"));
   capabilities.add(F("BUTTONS"));
   if(hardware.configured()) {
     capabilities.add(F("CONVEYOR"));
     capabilities.add(F("TIMED_CONVEYOR"));
+    capabilities.add(F("CONFIGURABLE_TIMING"));
+    JsonArray limits=doc.createNestedArray(F("pwmRange"));
+    limits.add(DASTOR_PWM_MIN);
+    limits.add(DASTOR_PWM_MAX);
   }
   queue(doc);
+  if(outputFree()) {trip(F("HELLO_FAILED"));return;}
   helloNonce[0]='\0';
   handshaken=true;sequence=0;eventHead=0;eventCount=0;lastHost=millis();pendingFault=fault;
 }
+// ArduinoJson also accepts unquoted keys, duplicate keys and trailing bytes.
+// Admit only the protocol's flat object of ASCII tokens and unsigned integers.
+void skipSpaces(const char *&p) { while(*p==' ' || *p=='\t') ++p; }
+bool token(const char *&p) {
+  if(*p++!='"') return false;
+  while((*p>='0' && *p<='9') || (*p>='a' && *p<='z') ||
+        (*p>='A' && *p<='Z') || *p=='_' || *p=='-') ++p;
+  return *p++=='"';
+}
+uint8_t fieldCount() {
+  const char *p=input;
+  skipSpaces(p);
+  if(*p++!='{') return 0;
+  for(uint8_t count=1;count<=6;++count) {
+    skipSpaces(p);
+    if(!token(p)) return 0;
+    skipSpaces(p);
+    if(*p++!=':') return 0;
+    skipSpaces(p);
+    if(*p=='"') {if(!token(p)) return 0;}
+    else {
+      const char *start=p;
+      while(*p>='0' && *p<='9') ++p;
+      if(p==start || p-start>5 || (p-start>1 && *start=='0')) return 0;
+    }
+    skipSpaces(p);
+    if(*p=='}') {++p;skipSpaces(p);return p==input+inputSize ? count : 0;}
+    if(*p++!=',') return 0;
+  }
+  return 0;
+}
 void processLine() {
-  if(deserializeJson(request,input,inputSize)) {trip(F("INVALID_JSON"));return;}
+  uint8_t fields=fieldCount();
+  if(!fields || deserializeJson(request,input,inputSize) || request.size()!=fields) {trip(F("INVALID_JSON"));return;}
   if(!request.is<JsonObject>() || !request[F("v")].is<int>() || request[F("v")].as<int>()!=1 || !request[F("t")].is<const char*>()) {trip(F("INVALID_FRAME"));return;}
   const char *type=request[F("t")];
   if(strcmp_P(type,PSTR("HELLO"))==0) {
@@ -127,18 +170,25 @@ void processLine() {
     home=true;target=0;status();return;
   }
   bool test=strcmp_P(type,PSTR("TEST_TO"))==0;
-  if((!test && strcmp_P(type,PSTR("MOVE_TO"))!=0) || request.size()!=(test?5:4) || !canonicalUuid(request[F("commandId")]) || !request[F("station")].is<unsigned int>()) {trip(F("INVALID_COMMAND"));return;}
+  if((!test && strcmp_P(type,PSTR("MOVE_TO"))!=0) || request.size()!=6 || !canonicalUuid(request[F("commandId")]) || !request[F("station")].is<unsigned int>()) {trip(F("INVALID_COMMAND"));return;}
   const char *id=request[F("commandId")];
   unsigned int requested=request[F("station")];
   if(requested<1 || requested>6) {trip(F("INVALID_STATION"));return;}
-  if(strcmp(id,commandId)==0) {if(moving && requested==target) execution(F("ACK"));else trip(F("DUPLICATE_ID"));return;} // never energize on replay
+  if(!request[F("durationMs")].is<uint16_t>()) {trip(F("INVALID_DURATION"));return;}
+  uint16_t ms=request[F("durationMs")];
+  if(ms<100 || ms>=MOVE_TIMEOUT_MS) {trip(F("INVALID_DURATION"));return;}
+  if(!request[F("pwm")].is<uint8_t>()) {trip(F("INVALID_PWM"));return;}
+  uint8_t pwm=request[F("pwm")];
+  if(!pwm || (hardware.configured() && (pwm<DASTOR_PWM_MIN || pwm>DASTOR_PWM_MAX))) {trip(F("INVALID_PWM"));return;}
+  if(strcmp(id,commandId)==0) {
+    if(moving && requested==target && ms==durationMs && pwm==activePwm && test==activeTest) execution(F("ACK"));
+    else trip(F("DUPLICATE_ID"));
+    return;
+  }
   uint32_t hash=fingerprint(id);
   for(uint8_t i=0;i<8;i++) if(recent[i]==hash) {trip(F("DUPLICATE_ID"));return;}
   if(moving) {trip(F("CONFLICTING_MOTION"));return;}
   if(fault || !hardware.configured() || hardware.emergency() || !home) {trip(F("NOT_READY"));return;}
-  if(test && !request[F("durationMs")].is<unsigned int>()) {trip(F("INVALID_DURATION"));return;}
-  durationMs=test?request[F("durationMs")].as<unsigned int>():STATION_MS[requested-1];
-  if(durationMs<100 || durationMs>=MOVE_TIMEOUT_MS) {trip(F("INVALID_DURATION"));return;}
   if(!outputFree())return; // no motion without ability to queue ACK
   strncpy(commandId,id,sizeof(commandId));target=(uint8_t)requested;
   execution(F("ACK"));
@@ -146,8 +196,9 @@ void processLine() {
   recent[recentIndex++ % 8]=hash;
   lastHost=millis();
   home=false;
-  if(!hardware.move()) {trip(F("DRIVER_NOT_READY"));return;}
-  moving=true;movingNotice=true;moveStarted=millis();
+  durationMs=ms;activePwm=pwm;activeTest=test;
+  if(!hardware.move(pwm)) {trip(F("DRIVER_NOT_READY"));return;}
+  moveStarted=millis();moving=true;movingNotice=true;
 }
 void setup() {
 #ifdef __AVR__
@@ -173,7 +224,13 @@ void loop() {
   if(moving) {
     uint32_t elapsed=now-moveStarted;
     if(elapsed>=MOVE_TIMEOUT_MS) trip(F("MOVE_TIMEOUT"));
-    else if(elapsed>=durationMs) {hardware.stop();moving=false;doneNotice=true;}
+    else if(elapsed>=durationMs) {
+      hardware.stop();
+      elapsedMs=(uint16_t)(millis()-moveStarted);
+      moving=false;
+      if(elapsedMs>=MOVE_TIMEOUT_MS) trip(F("MOVE_TIMEOUT"));
+      else doneNotice=true;
+    }
   }
   pumpOutput();
   if(outputFree() && helloNonce[0]) acknowledgeHello();
@@ -186,9 +243,14 @@ void loop() {
   uint8_t budget=32;
   while(budget-- && Serial.available()) {
     char c=(char)Serial.read();
-    if(c=='\n') {if(!discarding&&inputSize) {input[inputSize]='\0';processLine();}inputSize=0;discarding=false;}
-    else if(!discarding) {if(inputSize>=MAX_FRAME) {discarding=true;inputSize=0;trip(F("FRAME_TOO_LARGE"));}else if(c!='\r')input[inputSize++]=c;}
+    if(c=='\n') {
+      if(inputSize && input[inputSize-1]=='\r') --inputSize;
+      if(!discarding && inputSize) {input[inputSize]='\0';processLine();}
+      inputSize=0;discarding=false;
+    }
+    else if(!discarding) {if(inputSize>=MAX_FRAME) {discarding=true;inputSize=0;trip(F("FRAME_TOO_LARGE"));}else input[inputSize++]=c;}
   }
+  now=millis(); // sample time after bounded serial work
   for(uint8_t i=0;i<6;i++) {
     bool pressed=digitalRead(BUTTON_PINS[i])==LOW;
     if(pressed!=buttons[i].raw) {buttons[i].raw=pressed;buttons[i].changed=now;}

@@ -37,9 +37,9 @@ async fn hardware_heartbeat_reports_serial_observations_and_rejects_simulation()
         .and(body_json(serde_json::json!({
             "contract":"hardware.v1","deviceId":id,"sessionId":status.session_id,"state":"READY",
             "paused":false,"simulation":false,"serialConnected":true,"arduinoDetected":true,
-            "firmwareVersion":"1.0.2","protocolVersion":1,"safe":true,"currentPosition":4,
+            "firmwareVersion":"1.0.2","protocolVersion":1,"safe":false,"currentPosition":4,
             "activeCommandId":null,"buttonControllerOnline":true,"faultCode":null,
-            "capabilities":["BUTTONS","CONVEYOR"],"supportedActions":["MOVE_TO"]
+            "capabilities":["BUTTONS","CONVEYOR"],"supportedActions":[]
         })))
         .respond_with(ResponseTemplate::new(204))
         .expect(1)
@@ -260,6 +260,8 @@ async fn backend_command_through_same_serial_protocol_and_result_api() {
                 v: 1,
                 command_id: id,
                 station: received.target_station,
+                duration_ms: 2000,
+                pwm: 160,
             }
             .encode()
             .expect("encode"),

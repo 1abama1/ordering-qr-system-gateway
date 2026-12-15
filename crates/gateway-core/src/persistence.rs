@@ -11,6 +11,7 @@ impl LocalEventStore {
         let connection = Connection::open(path)?;
         connection.busy_timeout(std::time::Duration::from_secs(2))?;
         connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+            CREATE TABLE IF NOT EXISTS motion_snapshots(command_id TEXT PRIMARY KEY, payload TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS commands(id TEXT PRIMARY KEY, phase TEXT NOT NULL, simulation INTEGER NOT NULL, scope TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS outbox(id TEXT PRIMARY KEY, command_id TEXT NOT NULL, payload TEXT NOT NULL, scope TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS journal(id TEXT PRIMARY KEY, payload TEXT NOT NULL);
@@ -19,6 +20,39 @@ impl LocalEventStore {
             connection,
             scope: String::new(),
         })
+    }
+    pub fn conveyor(&self) -> Result<ConveyorConfig> {
+        let text: Option<String> = self
+            .connection
+            .query_row(
+                "SELECT value FROM metadata WHERE key='conveyor'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let config: ConveyorConfig = match text {
+            Some(text) => serde_json::from_str(&text)
+                .map_err(|_| Error::Config("corrupt conveyor settings"))?,
+            None => ConveyorConfig::default(),
+        };
+        config.validate()?;
+        Ok(config)
+    }
+    pub fn save_conveyor(&self, value: &ConveyorConfig) -> Result<()> {
+        value.validate()?;
+        self.put(
+            "conveyor",
+            &serde_json::to_string(value).map_err(|_| Error::Config("conveyor encoding"))?,
+        )
+    }
+    pub fn snapshot(&self, motion: &MotionSnapshot) -> Result<()> {
+        let payload =
+            serde_json::to_string(motion).map_err(|_| Error::Config("motion encoding"))?;
+        self.connection.execute(
+            "INSERT INTO motion_snapshots VALUES(?1,?2)",
+            params![motion.command_id.to_string(), payload],
+        )?;
+        Ok(())
     }
     pub fn settings(&self) -> Result<Settings> {
         let text: Option<String> = self

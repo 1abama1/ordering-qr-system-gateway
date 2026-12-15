@@ -4,6 +4,22 @@ use uuid::Uuid;
 
 pub const MAX_FRAME: usize = 256;
 
+pub fn motion_range(fw: &str, cap: &[String], range: Option<[u8; 2]>) -> Option<[u8; 2]> {
+    range.filter(|&[min, max]| {
+        min > 0
+            && min <= max
+            && fw == "1.0.3"
+            && [
+                "BUTTONS",
+                "CONVEYOR",
+                "TIMED_CONVEYOR",
+                "CONFIGURABLE_TIMING",
+            ]
+            .iter()
+            .all(|key| cap.iter().any(|c| c == key))
+    })
+}
+
 pub fn supported_firmware(fw: &str) -> bool {
     let parts: Vec<_> = fw.split('.').collect();
     parts.len() == 3
@@ -24,6 +40,8 @@ pub enum Frame {
         nonce: String,
         fw: String,
         cap: Vec<String>,
+        #[serde(rename = "pwmRange", default, skip_serializing_if = "Option::is_none")]
+        pwm_range: Option<[u8; 2]>,
     },
     #[serde(rename = "BTN")]
     Button {
@@ -53,6 +71,7 @@ pub enum Frame {
         station: u8,
         #[serde(rename = "durationMs")]
         duration_ms: u16,
+        pwm: u8,
     },
     #[serde(rename = "TIMED_DONE")]
     TimedDone {
@@ -60,6 +79,8 @@ pub enum Frame {
         #[serde(rename = "commandId")]
         command_id: Uuid,
         station: u8,
+        #[serde(rename = "elapsedMs")]
+        elapsed_ms: u16,
     },
     #[serde(rename = "MOVE_TO")]
     MoveTo {
@@ -67,6 +88,9 @@ pub enum Frame {
         #[serde(rename = "commandId")]
         command_id: Uuid,
         station: u8,
+        #[serde(rename = "durationMs")]
+        duration_ms: u16,
+        pwm: u8,
     },
     #[serde(rename = "ACK")]
     Ack {
@@ -128,7 +152,12 @@ impl Frame {
             {
                 return Err(Error::Protocol("invalid nonce"))
             }
-            Self::TestTo { duration_ms, .. } if !(100..14000).contains(duration_ms) => {
+            Self::TestTo { pwm: 0, .. } | Self::MoveTo { pwm: 0, .. } => {
+                return Err(Error::Protocol("invalid PWM"))
+            }
+            Self::TestTo { duration_ms, .. } | Self::MoveTo { duration_ms, .. }
+                if !(100..14000).contains(duration_ms) =>
+            {
                 return Err(Error::Protocol("invalid duration"))
             }
             Self::TestTo { station, .. }

@@ -205,8 +205,10 @@ async fn reset_during_calibration_latches_inspection_without_replay() {
     let old = handle.snapshot().session_id;
     handle
         .execute(UiAction::Calibrate {
+            pulse: false,
             station: 6,
             duration_ms: 8000,
+            pwm: 160,
             confirmed: true,
         })
         .await

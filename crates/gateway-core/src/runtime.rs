@@ -35,7 +35,18 @@ pub enum UiAction {
     ConfirmHome {
         confirmed: bool,
     },
+    SaveConveyor {
+        revision: u64,
+        motor_pwm: u8,
+        station_durations_ms: [u16; 6],
+    },
+    ApproveTest {
+        command_id: Uuid,
+        confirmed: bool,
+    },
     Calibrate {
+        pulse: bool,
+        pwm: u8,
         station: u8,
         duration_ms: u16,
         confirmed: bool,
@@ -77,7 +88,7 @@ enum Message {
 }
 enum NetJob {
     Ack(RemoteCommand),
-    Button(HardwareEvent),
+    ButtonUnauthorized(Uuid),
     Enroll(String, Reply),
     Reconnect,
 }
@@ -133,6 +144,7 @@ impl GatewaySupervisor {
             controller.state = ConveyorState::NeedsInspection;
         }
         let status = GatewayStatus {
+            conveyor: store.conveyor()?,
             settings,
             history,
             state: controller.state,
@@ -141,6 +153,10 @@ impl GatewaySupervisor {
         let (status_tx, status_rx) = watch::channel(status.clone());
         let (tx, rx) = mpsc::channel(128);
         let (net_tx, net_rx) = mpsc::channel(64);
+        let (buttons, button_rx) = mpsc::channel(32);
+        let (auth_tx, auth_rx) = watch::channel(None);
+        let button_status = status_rx.clone();
+        let button_net = net_tx.clone();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let handle = GatewayHandle {
             tx: tx.clone(),
@@ -148,8 +164,10 @@ impl GatewaySupervisor {
         };
         let task = tokio::spawn(async move {
             let mut network = tokio::spawn(async move {
-                let result =
-                    network_worker(path, vault, status_rx, tx.clone(), net_rx, shutdown_rx).await;
+                let result = tokio::select! {
+                    r=network_worker(path,vault,status_rx,tx.clone(),net_rx,shutdown_rx,auth_tx)=>r,
+                    ()=button_worker(button_rx,button_status,auth_rx,&tx,button_net)=>Ok(()),
+                };
                 if result.is_err() {
                     notify(&tx, Message::NetworkFailed).await;
                 }
@@ -167,6 +185,7 @@ impl GatewaySupervisor {
                 codec: SerialProtocolCodec::default(),
                 tx: status_tx,
                 net: net_tx,
+                buttons,
                 started: Instant::now(),
                 last_rx: Instant::now(),
                 last_ping: Instant::now(),
@@ -214,6 +233,7 @@ struct HardwareActor {
     codec: SerialProtocolCodec,
     tx: watch::Sender<GatewayStatus>,
     net: mpsc::Sender<NetJob>,
+    buttons: mpsc::Sender<(HardwareEvent, Instant)>,
     started: Instant,
     last_rx: Instant,
     last_ping: Instant,
@@ -249,6 +269,7 @@ impl HardwareActor {
         self.status.logs.truncate(200);
     }
     fn publish(&mut self) {
+        self.status.stationary = self.stationary();
         self.status.state = self.controller.state;
         self.status.home_confirmed = self.controller.home_confirmed;
         self.status.estimated_position = self.controller.estimated_position;
@@ -266,15 +287,34 @@ impl HardwareActor {
         });
     }
     fn record(&mut self, event: CommandExecutionResult) -> Result<()> {
+        if let Some(motion) = self
+            .status
+            .last_motion
+            .as_ref()
+            .filter(|m| m.command_id == event.command_id)
+        {
+            if motion.test {
+                if let Some(result) =
+                    &mut self.status.last_tests[usize::from(motion.target_station - 1)]
+                {
+                    result.outcome = event.kind.clone();
+                }
+            }
+            self.log(
+                "info",
+                format!(
+                    "{} {} · станция {}",
+                    event.kind, event.command_id, motion.target_station
+                ),
+            );
+        }
         if self.controller.inspection {
+            self.status.pulse_pwm = None;
             self.store.put("inspection", "true")?;
         }
         self.store.record(&event, self.status.simulation)?;
         self.status.history.insert(0, event);
         self.status.history.truncate(100);
-        if self.controller.inspection {
-            self.store.put("inspection", "true")?;
-        }
         Ok(())
     }
     async fn write(&mut self, frame: Frame) -> Result<()> {
@@ -344,6 +384,9 @@ impl HardwareActor {
         if let Some(task) = self.sim_task.take() {
             task.abort();
         }
+        self.status.pwm_range = None;
+        self.status.pulse_pwm = None;
+        self.status.last_tests = Default::default();
         self.status.usb_connected = false;
         self.status.handshake_complete = false;
         self.status.firmware = None;
@@ -360,7 +403,14 @@ impl HardwareActor {
     }
     async fn frame(&mut self, frame: Frame) -> Result<()> {
         self.status.statistics.frames += 1;
-        if let Frame::HelloAck { nonce, fw, cap, .. } = &frame {
+        if let Frame::HelloAck {
+            nonce,
+            fw,
+            cap,
+            pwm_range,
+            ..
+        } = &frame
+        {
             if *nonce != self.nonce
                 || !crate::protocol::supported_firmware(fw)
                 || !cap.iter().any(|c| c == "BUTTONS")
@@ -382,6 +432,10 @@ impl HardwareActor {
             self.status.firmware = Some(fw.clone());
             self.status.capabilities = cap.clone();
             self.controller.timed = cap.iter().any(|c| c == "TIMED_CONVEYOR");
+            self.status.pwm_range = crate::protocol::motion_range(fw, cap, *pwm_range);
+            if self.status.pwm_range.is_none() {
+                self.log("warn","Доступны только кнопки. Для привода нужна прошивка 1.0.3 с CONFIGURABLE_TIMING и проверенными границами PWM.");
+            }
             self.retry = 0;
             self.write(Frame::Status { v: 1 }).await?;
             self.log("info", "Handshake завершён; запрошен физический STATUS");
@@ -411,7 +465,11 @@ impl HardwareActor {
                     && self.status.backend_connected
                     && event.browser_session_id.is_some()
                 {
-                    if self.net.try_send(NetJob::Button(event.clone())).is_err() {
+                    if self
+                        .buttons
+                        .try_send((event.clone(), Instant::now()))
+                        .is_err()
+                    {
                         self.status.statistics.dropped += 1;
                     }
                 } else if !event.simulation {
@@ -435,7 +493,35 @@ impl HardwareActor {
                             ..
                         }
                 );
+            if let Frame::Fault { code, .. } = &frame {
+                self.log(
+                    "error",
+                    format!(
+                        "FAULT {} · {:?}",
+                        code,
+                        self.controller.active.as_ref().map(|a| a.id)
+                    ),
+                );
+                self.status.pulse_pwm = None;
+            }
             if let Some(result) = self.controller.frame(&frame) {
+                if let Frame::TimedDone {
+                    command_id,
+                    station,
+                    elapsed_ms,
+                    ..
+                } = &frame
+                {
+                    if result.kind == "TIMED_DONE" {
+                        if let Some(test) = self.status.last_tests[usize::from(*station - 1)]
+                            .as_mut()
+                            .filter(|t| t.command_id == *command_id)
+                        {
+                            test.elapsed_ms = Some(*elapsed_ms);
+                        }
+                        self.log("info",format!("TIMED_DONE {command_id} · таймер прошивки {elapsed_ms} мс · положение не измерено"));
+                    }
+                }
                 let stop = result.kind == "NEEDS_INSPECTION";
                 let done = result.kind == "TIMED_DONE";
                 self.record(result)?;
@@ -455,9 +541,25 @@ impl HardwareActor {
         }
         Ok(())
     }
+    fn stationary(&self) -> bool {
+        self.fresh_motion_status()
+            && self.controller.safe
+            && self.controller.stationary_verified
+            && self.controller.active.is_none()
+            && self.pending.is_none()
+    }
+    fn allowed_pwm(&self, pwm: u8) -> bool {
+        self.status
+            .pwm_range
+            .is_some_and(|[min, max]| (min..=max).contains(&pwm))
+    }
+    fn production_ready(&self, station: u8) -> bool {
+        self.status.conveyor.verified[usize::from(station - 1)]
+            && self.allowed_pwm(self.status.conveyor.motor_pwm)
+    }
     fn fresh_motion_status(&self) -> bool {
         self.status.handshake_complete
-            && self.status.capabilities.iter().any(|cap| cap == "CONVEYOR")
+            && self.status.pwm_range.is_some()
             && self
                 .fresh_status
                 .is_some_and(|t| t.elapsed() < Duration::from_secs(6))
@@ -475,6 +577,7 @@ impl HardwareActor {
         if self.status.simulation
             || self.status.paused
             || !self.status.backend_connected
+            || !self.production_ready(command.target_station)
             || !self.fresh_motion_status()
             || !self.controller.ready()
             || self.pending.is_some()
@@ -502,6 +605,7 @@ impl HardwareActor {
             || self.status.paused
             || self.status.simulation
             || !self.status.backend_connected
+            || !self.production_ready(command.target_station)
             || !self.fresh_motion_status()
             || !self.controller.ready()
             || command.expires_at <= Utc::now()
@@ -511,27 +615,69 @@ impl HardwareActor {
         self.move_to(command.command_id, command.target_station, None)
             .await
     }
-    async fn move_to(&mut self, id: Uuid, station: u8, test_ms: Option<u16>) -> Result<()> {
-        let frame =
-            self.controller
-                .start(id, station, self.started.elapsed().as_millis() as u64)?;
-        let frame = if let Some(duration_ms) = test_ms {
+    async fn move_to(
+        &mut self,
+        id: Uuid,
+        station: u8,
+        test: Option<(u16, u8, bool)>,
+    ) -> Result<()> {
+        let index = usize::from(station - 1);
+        let cfg = &self.status.conveyor;
+        let (duration_ms, pwm, pulse) =
+            test.unwrap_or((cfg.station_durations_ms[index], cfg.motor_pwm, false));
+        if !self.allowed_pwm(pwm) {
+            return Err(Error::Safety("PWM вне диапазона контроллера"));
+        }
+        let motion = MotionSnapshot {
+            command_id: id,
+            target_station: station,
+            duration_ms,
+            motor_pwm: pwm,
+            revision: cfg.revision,
+            started_at: Utc::now(),
+            test: test.is_some(),
+            simulation: self.status.simulation,
+        };
+        let frame = self.controller.start(
+            id,
+            station,
+            self.started.elapsed().as_millis() as u64,
+            duration_ms,
+            pwm,
+        )?;
+        let frame = if test.is_some() {
             self.controller.state = ConveyorState::Calibrating;
+            self.status.last_tests[index] = Some(TestResult {
+                command_id: id,
+                duration_ms,
+                motor_pwm: pwm,
+                elapsed_ms: None,
+                approved: false,
+                outcome: "SENT".into(),
+                pulse,
+                revision: cfg.revision,
+            });
             Frame::TestTo {
                 v: 1,
                 command_id: id,
                 station,
                 duration_ms,
+                pwm,
             }
         } else {
             frame
         };
+        self.store.snapshot(&motion)?;
+        let kind = if motion.test { "TEST_TO" } else { "MOVE_TO" };
+        self.log("info",format!("Сформирована {kind} {id} · станция {station} · {duration_ms} мс · PWM {pwm} · ревизия {}",motion.revision));
+        self.status.last_motion = Some(motion);
         // Durable SENT before serial write. A crash on either side of write is uncertain, never replayed.
         self.record(CommandExecutionResult::new(id, "SENT"))?;
         if let Err(e) = self.write(frame).await {
             self.disconnect().await?;
             return Err(e);
         }
+        self.log("info", format!("Serial записан {kind} {id}"));
         Ok(())
     }
     async fn action(&mut self, action: UiAction, reply: &mut Option<Reply>) -> Result<bool> {
@@ -560,6 +706,7 @@ impl HardwareActor {
                 } else {
                     self.wants_connection = false;
                     self.disconnect().await?;
+                    self.status.conveyor = self.store.conveyor()?;
                     self.status.simulation = enabled;
                     self.status.paused = true;
                     if enabled {
@@ -595,7 +742,79 @@ impl HardwareActor {
                     Ok(())
                 }
             }
+            UiAction::SaveConveyor {
+                revision,
+                motor_pwm,
+                station_durations_ms,
+            } => {
+                if !self.status.paused
+                    || !self.stationary()
+                    || !self.allowed_pwm(motor_pwm)
+                    || revision != self.status.conveyor.revision
+                {
+                    return Err(Error::Safety(
+                        "Нужны пауза, свежий неподвижный STATUS, допустимый PWM и текущая ревизия",
+                    ));
+                }
+                let next = self.status.conveyor.revised(
+                    motor_pwm,
+                    station_durations_ms,
+                    &self.status.last_tests,
+                )?;
+                if !self.status.simulation {
+                    self.store.save_conveyor(&next)?;
+                }
+                self.status.conveyor = next;
+                self.log(
+                    "info",
+                    format!(
+                        "Калибровка сохранена · ревизия {}",
+                        self.status.conveyor.revision
+                    ),
+                );
+                Ok(())
+            }
+            UiAction::ApproveTest {
+                command_id,
+                confirmed,
+            } => {
+                if !confirmed
+                    || !self.status.paused
+                    || !self.stationary()
+                    || self.controller.inspection
+                    || self.controller.state != ConveyorState::TimedDone
+                    || self
+                        .status
+                        .last_motion
+                        .as_ref()
+                        .is_none_or(|m| m.command_id != command_id || !m.test)
+                {
+                    return Err(Error::Safety(
+                        "Подтвердите результат после остановки и осмотра",
+                    ));
+                }
+                let test = self
+                    .status
+                    .last_tests
+                    .iter_mut()
+                    .flatten()
+                    .find(|t| {
+                        t.command_id == command_id
+                            && t.elapsed_ms.is_some()
+                            && t.outcome == "TIMED_DONE"
+                    })
+                    .ok_or(Error::Safety("Нет завершённого теста"))?;
+                test.revision = self.status.conveyor.revision;
+                test.approved = true;
+                if test.duration_ms <= 1000 {
+                    self.status.pulse_pwm = Some(test.motor_pwm);
+                }
+                self.log("info", format!("Оператор подтвердил тест {command_id}"));
+                Ok(())
+            }
             UiAction::Calibrate {
+                pulse,
+                pwm,
                 station,
                 duration_ms,
                 confirmed,
@@ -608,6 +827,11 @@ impl HardwareActor {
                     || self.pending.is_some()
                     || !(1..=6).contains(&station)
                     || !(100..14000).contains(&duration_ms)
+                    || (pulse && !matches!(duration_ms, 100 | 250 | 500 | 1000))
+                    || !self.allowed_pwm(pwm)
+                    || (!self.status.simulation
+                        && duration_ms > 1000
+                        && self.status.pulse_pwm != Some(pwm))
                     || (!self.status.simulation
                         && self.status.enrolled
                         && !self.status.backend_connected)
@@ -617,8 +841,11 @@ impl HardwareActor {
                     ))
                 } else {
                     let id = Uuid::new_v4();
-                    self.store.receive(id, true)?; // local only, never publish as an order
-                    self.move_to(id, station, Some(duration_ms)).await
+                    if !self.store.receive(id, true)? {
+                        return Err(Error::Safety("duplicate test id"));
+                    }
+                    self.move_to(id, station, Some((duration_ms, pwm, pulse)))
+                        .await
                 }
             }
             UiAction::ManualMove { station, confirmed } => {
@@ -638,7 +865,9 @@ impl HardwareActor {
                 }
             }
             UiAction::Stop {} => {
+                self.status.pulse_pwm = None;
                 let r = self.write(Frame::Stop { v: 1 }).await;
+                self.log("warn", format!("STOP · {:?}", self.status.active_command));
                 if let Some(event) = self.controller.uncertain("OPERATOR_STOP") {
                     self.record(event)?;
                 }
@@ -868,6 +1097,7 @@ impl HardwareActor {
                     self.status.last_heartbeat = Some(Utc::now());
                     self.status.browser_session_id = config.browser_session_id;
                     self.binding_expiry = config.browser_session_expires_at;
+                    self.status.table_numbers = config.table_numbers;
                     self.status.settings.station_mapping = config.station_mapping;
                 }
                 Event::Message(Some(Message::Identity(id))) => {
@@ -897,9 +1127,20 @@ impl HardwareActor {
                 Event::Message(Some(Message::Log(message))) => self.log("warn", message),
                 Event::Read(Ok(0) | Err(_)) => self.disconnect().await?,
                 Event::Read(Ok(n)) => {
-                    for frame in self.codec.feed(&bytes[..n]) {
+                    let read_at = Instant::now();
+                    let frames = self.codec.feed(&bytes[..n]);
+                    let parse_us = read_at.elapsed().as_micros() as u64;
+                    for frame in frames {
                         match frame {
                             Ok(frame) => {
+                                if let Frame::Button { seq, .. } = &frame {
+                                    tracing::debug!(
+                                        seq,
+                                        parse_us,
+                                        read_to_dispatch_us = read_at.elapsed().as_micros() as u64,
+                                        "BTN serial batch"
+                                    );
+                                }
                                 if let Err(e) = self.frame(frame).await {
                                     match e {
                                         Error::Io(_) | Error::Unavailable => {
@@ -935,6 +1176,63 @@ async fn notify(tx: &mpsc::Sender<Message>, message: Message) {
         tracing::warn!("hardware actor closed");
     }
 }
+struct ButtonAuth {
+    client: BackendApiClient,
+    token: secrecy::SecretString,
+    expires_at: DateTime<Utc>,
+    generation: Uuid,
+}
+// One ordered consumer. No durable replay, no waiting for heartbeat or command ACK.
+async fn button_worker(
+    mut queue: mpsc::Receiver<(HardwareEvent, Instant)>,
+    status: watch::Receiver<GatewayStatus>,
+    auth: watch::Receiver<Option<Arc<ButtonAuth>>>,
+    tx: &mpsc::Sender<Message>,
+    net: mpsc::Sender<NetJob>,
+) {
+    let mut rejected = None;
+    while let Some((event, enqueued)) = queue.recv().await {
+        let now = Utc::now();
+        let live = {
+            let s = status.borrow();
+            s.backend_connected
+                && !s.simulation
+                && s.handshake_complete
+                && s.device_id == Some(event.device_id)
+                && s.session_id == event.session_id
+                && s.browser_session_id == event.browser_session_id
+                && event.browser_session_id.is_some()
+        };
+        let access = auth.borrow().clone();
+        let Some(a) = access.filter(|a| {
+            live && Some(a.generation) != rejected
+                && a.expires_at > now + chrono::Duration::seconds(5)
+                && event.expires_at > now
+        }) else {
+            notify(tx, Message::ButtonDropped).await;
+            continue;
+        };
+        let ttl = (event.expires_at - now)
+            .to_std()
+            .unwrap_or_default()
+            .min(Duration::from_millis(1500).saturating_sub(enqueued.elapsed()));
+        if ttl.is_zero() {
+            notify(tx, Message::ButtonDropped).await;
+            continue;
+        }
+        let sent = Instant::now();
+        let result = tokio::time::timeout(ttl, a.client.button(&a.token, &event)).await;
+        tracing::debug!(id=%event.event_id,seq=event.seq,queue_us=(sent-enqueued).as_micros() as u64,
+            http_us=sent.elapsed().as_micros() as u64,"BTN");
+        if matches!(result, Ok(Err(Error::Http(401 | 403)))) {
+            rejected = Some(a.generation);
+            let _ = net.send(NetJob::ButtonUnauthorized(a.generation)).await;
+        }
+        if !matches!(result, Ok(Ok(()))) {
+            notify(tx, Message::ButtonDropped).await;
+        }
+    }
+}
 async fn network_worker(
     path: PathBuf,
     vault: Arc<dyn CredentialStore>,
@@ -942,6 +1240,7 @@ async fn network_worker(
     tx: mpsc::Sender<Message>,
     mut jobs: mpsc::Receiver<NetJob>,
     mut shutdown: watch::Receiver<bool>,
+    auth: watch::Sender<Option<Arc<ButtonAuth>>>,
 ) -> Result<()> {
     let mut store = LocalEventStore::open(&path)?;
     let mut origin = status.borrow().settings.backend_url.clone();
@@ -985,6 +1284,7 @@ async fn network_worker(
                 &origin,
                 cfg!(debug_assertions) && snapshot.settings.allow_loopback_http,
             )?;
+            auth.send_replace(None);
             token = None;
             credentials = None;
             config = None;
@@ -994,6 +1294,7 @@ async fn network_worker(
             .as_ref()
             .is_some_and(|t| t.expires_at <= Utc::now() + chrono::Duration::seconds(5))
         {
+            auth.send_replace(None);
             token = None;
             notify(&tx, Message::Offline).await;
         }
@@ -1029,7 +1330,7 @@ async fn network_worker(
             && !snapshot.paused
             && !snapshot.simulation
             && snapshot.backend_connected
-            && snapshot.capabilities.iter().any(|cap| cap == "CONVEYOR")
+            && snapshot.pwm_range.is_some()
             && snapshot.active_command.is_none()
             && Instant::now() >= next;
         if !can_poll {
@@ -1067,6 +1368,7 @@ async fn network_worker(
         match event {
             Event::Shutdown | Event::Job(None) => break,
             Event::Job(Some(NetJob::Reconnect)) => {
+                auth.send_replace(None);
                 token = None;
                 config = None;
                 next = Instant::now();
@@ -1082,6 +1384,7 @@ async fn network_worker(
                     .await
                     .map_err(|_| Error::Credentials)??;
                     credentials = Some(c);
+                    auth.send_replace(None);
                     token = None;
                     config = None;
                     next = Instant::now();
@@ -1107,27 +1410,13 @@ async fn network_worker(
                 }
                 notify(&tx, Message::Acked(command, accepted)).await;
             }
-            Event::Job(Some(NetJob::Button(event))) => {
-                if event.expires_at <= Utc::now()
-                    || snapshot.simulation
-                    || event.session_id != snapshot.session_id
-                    || !snapshot.backend_connected
+            Event::Job(Some(NetJob::ButtonUnauthorized(generation))) => {
+                if auth
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|a| a.generation == generation)
                 {
-                    notify(&tx, Message::ButtonDropped).await;
-                } else if let Some(t) = &token {
-                    let ttl = (event.expires_at - Utc::now())
-                        .to_std()
-                        .unwrap_or(Duration::ZERO);
-                    match tokio::time::timeout(ttl, api.button(&t.access_token, &event)).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => {
-                            error = Some(e);
-                            notify(&tx, Message::ButtonDropped).await;
-                        }
-                        Err(_) => notify(&tx, Message::ButtonDropped).await,
-                    }
-                } else {
-                    notify(&tx, Message::ButtonDropped).await;
+                    error = Some(Error::Http(401));
                 }
             }
             Event::Poll(Ok(Some(command))) => {
@@ -1149,6 +1438,14 @@ async fn network_worker(
                         let cfg = api.config(&t.access_token, c.device_id).await?;
                         api.heartbeat(&t.access_token, &snapshot).await?;
                         api.telemetry(&t.access_token, &snapshot).await?;
+                        if auth.borrow().is_none() {
+                            auth.send_replace(Some(Arc::new(ButtonAuth {
+                                client: api.clone(),
+                                token: t.access_token.clone(),
+                                expires_at: t.expires_at,
+                                generation: Uuid::new_v4(),
+                            })));
+                        }
                         notify(&tx, Message::Online(cfg.clone())).await;
                         config = Some(cfg);
                         let scope = format!("{}|{}", origin, c.device_id);
@@ -1167,10 +1464,12 @@ async fn network_worker(
             _ => {}
         }
         if let Some(e) = error {
+            auth.send_replace(None);
             tracing::warn!(error=%e,"device API request failed");
             notify(&tx, Message::Offline).await;
             config = None;
             if matches!(e, Error::Http(401 | 403)) {
+                auth.send_replace(None);
                 token = None;
             }
             notify(

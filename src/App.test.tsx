@@ -5,12 +5,24 @@ import App, { ButtonPad, Conveyor } from "./App";
 import { statusSchema, type Status } from "./api";
 import { useUi } from "./store";
 const status: Status = {
+  tableNumbers: null,
+  conveyor: {
+    motorPwm: 160,
+    stationDurationsMs: [2000, 2000, 5000, 5000, 8000, 8000],
+    revision: 0,
+    verified: Array(6).fill(false),
+  },
+  stationary: true,
+  lastMotion: null,
+  lastTests: Array(6).fill(null),
+  pulsePwm: 160,
+  pwmRange: [120, 180],
   state: "READY",
   usbConnected: true,
   handshakeComplete: true,
   safe: true,
-  firmware: "1.0.0",
-  capabilities: ["BUTTONS", "CONVEYOR"],
+  firmware: "1.0.3",
+  capabilities: ["BUTTONS", "CONVEYOR", "CONFIGURABLE_TIMING"],
   sessionId: "session",
   position: 1,
   homeConfirmed: false,
@@ -130,7 +142,121 @@ it("separates local HOME from all six confirmed timed tests", () => {
       type: "calibrate",
       station: i + 1,
       duration_ms: ms,
+      pulse: false,
+      pwm: 160,
       confirmed: true,
     });
   }
+});
+
+it("edits seconds and PWM without motion and explicitly saves all stations", () => {
+  const act = vi.fn();
+  const device = {
+    ...status,
+    simulation: false,
+    backendConnected: true,
+    homeConfirmed: true,
+    pulsePwm: null,
+    tableNumbers: [11, 12, 42, 55, 63, 78],
+  };
+  const { rerender } = render(<Conveyor s={device} act={act} />);
+  expect(screen.getByText("Столик 42")).toBeInTheDocument();
+  const save = screen.getByRole("button", { name: "Сохранить настройки" });
+  const input = screen.getByLabelText("Время станции 3, с");
+  fireEvent.change(input, { target: { value: "4.3501" } });
+  expect(save).toBeDisabled();
+  fireEvent.change(input, { target: { value: "4,25" } });
+  fireEvent.click(screen.getByRole("button", { name: "Станция 3, +100 мс" }));
+  expect(input).toHaveValue("4.35");
+  fireEvent.change(screen.getByLabelText("PWM"), { target: { value: "181" } });
+  expect(save).toBeDisabled();
+  fireEvent.change(screen.getByLabelText("PWM"), { target: { value: "149" } });
+  expect(screen.getByRole("button", { name: "Тест 3" })).toBeDisabled();
+  expect(act).not.toHaveBeenCalled();
+  fireEvent.click(save);
+  expect(act).toHaveBeenCalledWith({
+    type: "save_conveyor",
+    revision: 0,
+    motor_pwm: 149,
+    station_durations_ms: [2000, 2000, 4350, 5000, 8000, 8000],
+  });
+  fireEvent.click(screen.getByRole("button", { name: "100 мс" }));
+  expect(act).toHaveBeenCalledTimes(1);
+  fireEvent.click(screen.getByRole("button", { name: "Подтверждаю" }));
+  expect(act).toHaveBeenLastCalledWith({
+    type: "calibrate",
+    station: 1,
+    pwm: 149,
+    duration_ms: 100,
+    pulse: true,
+    confirmed: true,
+  });
+  rerender(
+    <Conveyor
+      s={{
+        ...device,
+        stationary: false,
+        state: "CALIBRATING",
+        activeCommand: "test",
+      }}
+      act={act}
+    />,
+  );
+  expect(input).toBeDisabled();
+  expect(save).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "STOP" }));
+  expect(act).toHaveBeenLastCalledWith({ type: "stop" });
+});
+it("keeps older firmware in input-only mode", () => {
+  render(
+    <Conveyor
+      s={{ ...status, pwmRange: null, firmware: "1.0.2" }}
+      act={vi.fn()}
+    />,
+  );
+  expect(screen.getByText(/Доступны только кнопки/)).toBeVisible();
+  expect(screen.getByRole("button", { name: "100 мс" })).toBeDisabled();
+});
+
+it("requires separate confirmation of a station and a test pulse", () => {
+  const act = vi.fn();
+  const test = {
+    commandId: "test",
+    durationMs: 100,
+    motorPwm: 160,
+    revision: 0,
+    elapsedMs: 101,
+    approved: false,
+    outcome: "TIMED_DONE",
+    pulse: true,
+  };
+  const device: Status = {
+    ...status,
+    simulation: false,
+    state: "TIMED_DONE",
+    homeConfirmed: false,
+    safe: false,
+    lastTests: [test, null, null, null, null, null],
+    lastMotion: {
+      ...test,
+      targetStation: 1,
+      startedAt: "2026-12-15T00:00:00Z",
+      test: true,
+      simulation: false,
+    },
+  };
+  render(<Conveyor s={device} act={act} />);
+  fireEvent.click(
+    screen.getByRole("button", { name: "Подтвердить результат" }),
+  );
+  expect(screen.getByRole("dialog")).toHaveTextContent(
+    "Импульс не подтверждает калибровку станции",
+  );
+  expect(act).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Подтверждаю" }));
+  expect(act).toHaveBeenCalledWith({
+    type: "approve_test",
+    command_id: "test",
+    confirmed: true,
+  });
 });

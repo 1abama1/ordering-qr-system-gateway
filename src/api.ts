@@ -25,6 +25,44 @@ export const buttonSchema = z.object({
   simulation: z.boolean(),
 });
 export const statusSchema = z.object({
+  tableNumbers: z.array(z.number()).length(6).nullable(),
+  conveyor: z.object({
+    motorPwm: z.number().int().min(1).max(255),
+    stationDurationsMs: z.array(z.number().int().min(100).max(13999)).length(6),
+    verified: z.array(z.boolean()).length(6),
+    revision: z.number().int().nonnegative(),
+  }),
+  pwmRange: z.tuple([z.number(), z.number()]).nullable(),
+  stationary: z.boolean(),
+  pulsePwm: z.number().nullable(),
+  lastMotion: z
+    .object({
+      commandId: z.string(),
+      targetStation: z.number(),
+      durationMs: z.number(),
+      motorPwm: z.number(),
+      revision: z.number(),
+      startedAt: z.string(),
+      test: z.boolean(),
+      simulation: z.boolean(),
+    })
+    .nullable(),
+  lastTests: z
+    .array(
+      z
+        .object({
+          commandId: z.string(),
+          durationMs: z.number(),
+          motorPwm: z.number(),
+          pulse: z.boolean(),
+          revision: z.number(),
+          elapsedMs: z.number().nullable(),
+          approved: z.boolean(),
+          outcome: z.string(),
+        })
+        .nullable(),
+    )
+    .length(6),
   state: z.enum([
     "DISCONNECTED",
     "INITIALIZING",

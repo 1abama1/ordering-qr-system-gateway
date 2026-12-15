@@ -986,3 +986,95 @@ dialog .actions {
     font-size: 8px;
   }
 }
+
+.drive-facts,
+.cal-last,
+.cal-number,
+.cal-steps {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.drive-facts {
+  margin: 0 21px;
+  gap: 10px 24px;
+  font-size: 13px;
+}
+.cal-number input {
+  width: 82px;
+  font-variant-numeric: tabular-nums;
+}
+.cal-number input[aria-invalid="true"] {
+  border-color: #d57973;
+}
+.cal-rows {
+  container-type: inline-size;
+}
+.cal-row {
+  display: grid;
+  grid-template-columns: 1fr 110px auto 1.6fr auto;
+  align-items: center;
+  gap: 10px 16px;
+  padding: 16px 21px;
+  border-block-start: 1px solid var(--border);
+  font-size: 13px;
+}
+.cal-row small,
+.cal-last {
+  display: block;
+  color: var(--muted);
+  margin-top: 4px;
+  font-size: 12px;
+}
+.cal-last {
+  grid-column: 1/-1;
+  display: flex;
+  justify-content: space-between;
+}
+.cal-last strong {
+  color: var(--green);
+}
+.cal-steps button,
+.cal-last button {
+  padding: 6px 9px;
+  font-size: 12px;
+}
+.cal-log {
+  font:
+    12px/1.9 Consolas,
+    monospace;
+  margin: 0 21px;
+  overflow-wrap: anywhere;
+}
+.active-stop {
+  position: fixed;
+  right: 24px;
+  bottom: 22px;
+  z-index: 20;
+  font-weight: 700;
+  box-shadow: 0 3px 15px #0005;
+  padding: 14px 22px;
+}
+@container (max-width:790px) {
+  .cal-row {
+    grid-template-columns: 1fr 1fr auto;
+  }
+  .cal-steps {
+    grid-column: 1/3;
+    grid-row: 2;
+  }
+  .cal-row > button {
+    grid-column: 3;
+    grid-row: 2;
+  }
+}
+@container (max-width:510px) {
+  .cal-row {
+    grid-template-columns: 1fr 1fr;
+  }
+  .cal-row > button {
+    grid-column: 2;
+    grid-row: 3;
+  }
+}

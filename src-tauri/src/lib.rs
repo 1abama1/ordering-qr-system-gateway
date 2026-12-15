@@ -82,7 +82,11 @@ fn show(app: &tauri::AppHandle) {
 pub fn run() {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::new(
-            "gateway_core=info,dastor_gateway=info",
+            if std::env::var("DASTOR_BUTTON_TRACE").as_deref() == Ok("1") {
+                "gateway_core=info,gateway_core::runtime=debug,dastor_gateway=info"
+            } else {
+                "gateway_core=info,dastor_gateway=info"
+            },
         ))
         .with_ansi(false)
         .init();

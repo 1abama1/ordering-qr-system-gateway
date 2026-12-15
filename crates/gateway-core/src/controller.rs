@@ -5,6 +5,7 @@ use uuid::Uuid;
 pub struct Execution {
     pub id: Uuid,
     pub target: u8,
+    pub duration_ms: u16,
     pub ack_deadline: u64,
     pub move_deadline: u64,
     pub acked: bool,
@@ -80,13 +81,26 @@ impl ConveyorController {
             && self.active.is_none()
             && self.known_start()
     }
-    pub fn start(&mut self, id: Uuid, target: u8, now: u64) -> Result<Frame> {
-        if id.is_nil() || !self.ready() || !(1..=6).contains(&target) {
+    pub fn start(
+        &mut self,
+        id: Uuid,
+        target: u8,
+        now: u64,
+        duration_ms: u16,
+        pwm: u8,
+    ) -> Result<Frame> {
+        if !(100..14000).contains(&duration_ms)
+            || pwm == 0
+            || id.is_nil()
+            || !self.ready()
+            || !(1..=6).contains(&target)
+        {
             return Err(Error::Safety("controller is not ready"));
         }
         self.active = Some(Execution {
             id,
             target,
+            duration_ms,
             ack_deadline: now + 2000,
             move_deadline: now + 15000,
             acked: false,
@@ -99,6 +113,8 @@ impl ConveyorController {
             v: 1,
             command_id: id,
             station: target,
+            duration_ms,
+            pwm,
         })
     }
     pub fn uncertain(&mut self, reason: &str) -> Option<CommandExecutionResult> {
@@ -147,15 +163,19 @@ impl ConveyorController {
                 return self.uncertain("UNEXPECTED_MOVING");
             }
             Frame::TimedDone {
+                elapsed_ms,
                 command_id,
                 station,
                 ..
             } => {
                 if !self.timed
-                    || !self
-                        .active
-                        .as_ref()
-                        .is_some_and(|a| a.id == *command_id && a.target == *station && a.moving)
+                    || !self.active.as_ref().is_some_and(|a| {
+                        a.id == *command_id
+                            && a.target == *station
+                            && a.moving
+                            && *elapsed_ms >= a.duration_ms
+                            && *elapsed_ms < 14000
+                    })
                 {
                     return self.uncertain("TIMED_DONE_MISMATCH");
                 }
